@@ -67,7 +67,7 @@
 
       # Flags
 
-      --corroboration <n>             # witnesses that must report a URL inaccessible to score it S3 (default: 2)
+      --corroboration <n>   # witnesses that must report a URL inaccessible to score it S3 (default: 2)
       ```
 
       Classify writes the results (see below) and assigns every URL one of five states (S0-S4):
