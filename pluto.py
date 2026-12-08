@@ -15,6 +15,7 @@ import heapq
 import json
 import logging
 import math
+import numpy as np
 import os
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -28,6 +29,8 @@ import sqlite3
 import threading
 import time
 import uuid
+import shutil
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from collections import OrderedDict
@@ -173,15 +176,18 @@ class UrlParts:
 _TLD_EXTRACTOR = None
 
 
-def split_url(raw_url: str, canonical: str | None = None) -> UrlParts:
+def _tld_extract(host: str):
   global _TLD_EXTRACTOR
   if _TLD_EXTRACTOR is None:
     import tldextract
     _TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
+  return _TLD_EXTRACTOR(host)
 
+
+def split_url(raw_url: str, canonical: str | None = None) -> UrlParts:
   canonical = canonical or canonicalize(raw_url)
   host = urlsplit(canonical).netloc
-  suffix = _TLD_EXTRACTOR(host).suffix
+  suffix = _tld_extract(host).suffix
   return UrlParts(canonical_url=canonical, domain=host, tld=f".{suffix}" if suffix else "")
 
 
@@ -242,11 +248,27 @@ EVENTS_SCHEMA = pa.schema([
   ("archive", pa.string()),
 ])
 
+LABELS_SCHEMA = pa.schema([
+  ("url_id", pa.string()),
+  ("archive", pa.string()),
+  ("holds", pa.bool_()),
+  ("verified", pa.bool_()),
+  ("weight", pa.float64()),
+  ("first_pass_empty", pa.bool_()),
+  ("recovered", pa.bool_()),
+  ("p", pa.float64()),
+  ("selection", pa.string()),
+  ("collections_queried", pa.string()),
+  ("collections_held", pa.string()),
+  ("label_time", pa.timestamp("s", tz="UTC")),
+])
+
 TABLES = {
   "urls": URLS_SCHEMA,
   "observations": OBSERVATIONS_SCHEMA,
   "captures": CAPTURES_SCHEMA,
   "events": EVENTS_SCHEMA,
+  "labels": LABELS_SCHEMA,
 }
 
 
@@ -342,11 +364,51 @@ def _compile_one(toml_path: Path) -> dict | None:
       entry["default_collection"] = ids[0]
       entry["collections"] = ids
 
+  entry["manifest"] = _manifest_declarations(archive, entry)
   return entry
 
 
+def _coverage_years(value) -> tuple[int | None, int | None]:
+  if not isinstance(value, str) or "/" not in value:
+    return None, None
+  start, end = value.split("/", 1)
+  def year(part: str) -> int | None:
+    m = re.match(r"\s*(\d{4})", part)
+    return int(m.group(1)) if m else None
+  return year(start), year(end)
+
+
+def _manifest_declarations(archive: dict, entry: dict) -> dict:
+  scope = archive.get("scope", {}) or {}
+  org = archive.get("organisation", {}) or {}
+  authority = scope.get("authority")
+  authority_type = authority.get("type") if isinstance(authority, dict) else authority
+  locations = org.get("location") or []
+  if isinstance(locations, str):
+    locations = [locations]
+  countries = sorted({str(loc).split("-")[0].upper() for loc in locations if loc})
+  crawl = [str(c) for c in (scope.get("crawl") or [])]
+  domains = sorted({str(d).strip().lower().lstrip(".") for d in (scope.get("domains") or []) if str(d).strip(".")})
+  start, end = _coverage_years(scope.get("coverage"))
+  if start is None:
+    start = entry.get("established")
+  collections = []
+  for c in scope.get("collections") or []:
+    if isinstance(c, dict) and c.get("id"):
+      c_start, c_end = _coverage_years(c.get("coverage"))
+      collections.append({"id": c["id"], "start": c_start, "end": c_end})
+  return {
+    "domains": domains,
+    "countries": countries,
+    "legal_deposit": authority_type == "legal_deposit",
+    "crawl": crawl,
+    "coverage_start": start,
+    "coverage_end": end,
+    "collections": collections,
+  }
+
+
 def import_registry(dest: Path = REGISTRY_DIR, source: Path | None = None) -> int:
-  import shutil
   import subprocess
   import tempfile
 
@@ -609,7 +671,7 @@ class LiveWebAdapter(ArchiveAdapter):
       exc.penalise = not remembered
       raise exc
 
-  def query(self, url: str) -> LiveResponse:
+  def query(self, url: str, **_routing) -> LiveResponse:
     host = urlsplit(url).hostname
     if host:
       self._check_dns(host)
@@ -735,26 +797,27 @@ class WebArchiveAdapter(ArchiveAdapter):
   def _collection_ids(self) -> list[str | None]:
     return list(self.entry.collections) if self.entry.collections else [self.entry.default_collection]
 
-  def query(self, url: str) -> list[tuple[str, str]]:
+  def query(self, url: str, collections: list[str] | None = None, fresh: bool = False) -> list[tuple]:
     batcher = self.batcher
     if batcher is not None:
-      answer = batcher.answer(url)
+      answer = None if fresh else batcher.answer(url)
       if answer is not None:
         return answer
       if self.limiter is not None:
         self.limiter.wait()
-    return self._query_one(url)
+    return self._query_one(url, collections)
 
-  def _query_one(self, url: str) -> list[tuple[str, str]]:
+  def _query_one(self, url: str, collections: list[str] | None = None) -> list[tuple]:
+    ids = collections or self._collection_ids()
     if self.entry.usable_cdx():
       if self.history == "lifespan":
-        return [item for collection in self._collection_ids() for item in self._get_first_and_last(url, collection)]
-      return [("cdx", self._get_paginated_cdx(url, collection)) for collection in self._collection_ids()]
+        return [(*item, collection) for collection in ids for item in self._get_first_and_last(url, collection)]
+      return [("cdx", self._get_paginated_cdx(url, collection), collection) for collection in ids]
     if self.entry.usable_timemap():
       return [
         ("timemap", self._get(_fill_template(
-          self.entry.timemap_endpoint, url, replace(self.entry, default_collection=collection))))
-        for collection in self._collection_ids()
+          self.entry.timemap_endpoint, url, replace(self.entry, default_collection=collection))), collection)
+        for collection in ids
       ]
     raise WitnessError("client_error", f"{self.entry.id} has no usable online endpoint")
 
@@ -851,10 +914,12 @@ class WebArchiveAdapter(ArchiveAdapter):
       raise WitnessError("client_error", f"{self.entry.id} HTTP {resp.status_code}")
     return resp.text
 
-  def parse(self, url: str, raw: list[tuple[str, str]]) -> AdapterResult:
+  def parse(self, url: str, raw: list[tuple]) -> AdapterResult:
     all_captures: list[dict] = []
     any_text = False
-    for kind, text in raw:
+    for item in raw:
+      kind, text = item[0], item[1]
+      collection = item[2] if len(item) > 2 else None
       if not text.strip() or (kind == "cdx" and self._cdx_is_empty(text)):
         continue
       any_text = True
@@ -862,6 +927,8 @@ class WebArchiveAdapter(ArchiveAdapter):
         all_captures.extend(_captures_from_json(text))
         continue
       parsed = self._parse_cdx(text) if kind == "cdx" else self._parse_timemap(text)
+      for cap in parsed:
+        cap["collection"] = collection or ""
       if not parsed and (text.lstrip()[:1] == "<" or kind == "cdx"):
         raise WitnessError(
           "malformed_response",
@@ -1054,7 +1121,7 @@ def _match_key(url: str) -> str:
 
 
 CAPTURE_FIELDS = ("capture_time", "memento_url", "mime_type", "status", "digest",
-                  "warc_file", "record_id", "query_status", "content_length")
+                  "warc_file", "record_id", "query_status", "content_length", "collection")
 
 
 def _captures_to_json(rows: list[tuple]) -> str:
@@ -1084,6 +1151,7 @@ class HostBatcher:
     self.host_locks: dict[str, threading.Lock] = {}
     self.cache: OrderedDict[str, dict] = OrderedDict()
     self.cache_sizes: dict[str, int] = {}
+    self.cached_rows = 0
     self.per_url_hosts: set[str] = set()
     self.failures: dict[str, int] = {}
     self.stats = {"host_queries": 0, "pages": 0, "answered": 0, "per_url": 0, "hosts_too_big": 0}
@@ -1142,11 +1210,13 @@ class HostBatcher:
 
   def _remember(self, host: str, index: dict) -> None:
     with self.lock:
+      size = sum(len(rows) for rows in index.values())
       self.cache[host] = index
-      self.cache_sizes[host] = sum(len(rows) for rows in index.values())
-      while sum(self.cache_sizes.values()) > self.settings["cache_rows"] and len(self.cache) > 1:
+      self.cached_rows += size - self.cache_sizes.get(host, 0)
+      self.cache_sizes[host] = size
+      while self.cached_rows > self.settings["cache_rows"] and len(self.cache) > 1:
         old_host, _ = self.cache.popitem(last=False)
-        del self.cache_sizes[old_host]
+        self.cached_rows -= self.cache_sizes.pop(old_host)
       if self.verified is None:
         if len(index) >= 2:
           self.verified = True
@@ -1167,6 +1237,7 @@ class HostBatcher:
       if total > self.settings["max_host_rows"]:
         return None
       for capture in captures:
+        capture["collection"] = collection or ""
         row = tuple(capture.get(name) for name in CAPTURE_FIELDS)
         index.setdefault(_match_key(capture["memento_url"]), []).append(row)
     now = datetime.now(timezone.utc)
@@ -1686,15 +1757,15 @@ def _discover_normalise_domain(domain: str) -> str:
   return domain.lower().replace("http://", "").replace("https://", "").strip("/")
 
 
-def _discover_host(url: str) -> str:
-  from urllib.parse import urlparse
+def _hostname(url: str) -> str:
   try:
-    return (urlparse(url).hostname or "").lower()
+    host = urlsplit(url if "://" in url else "http://" + url).hostname or ""
   except ValueError:
     return ""
+  return host.lower().rstrip(".")
 
 
-def _discover_in_domain(host: str, domain: str) -> bool:
+def _in_domain(host: str, domain: str) -> bool:
   return bool(host) and (host == domain or host.endswith("." + domain))
 
 
@@ -1878,8 +1949,8 @@ def discover_candidates(
         continue
       any_coverage = True
       for timestamp, original_url, mime in _fetch_domain_captures(domain, base, session, page_size, stats):
-        host = _discover_host(original_url)
-        if not _discover_in_domain(host, domain):
+        host = _hostname(original_url)
+        if not _in_domain(host, domain):
           continue
         count += 1
         canonical_host = _discover_canonical_host(host)
@@ -1926,6 +1997,529 @@ def discover_candidates(
     rows += [{"url": url, "first_observed_year": ts[:4], "url_type": "deep"}
          for url, ts in earliest_url.items() if url not in existing_urls]
   return rows
+
+# ------------------- Manifest-informed Memento Routing -------------------
+
+ROUTING_SETTINGS = {
+  "hash_bits": 16,
+  "prior_bias_bulk": 0.0,
+  "prior_bias_other": -2.2,
+  "lambda_bias": 1.0,
+  "lambda_uri": 1.0,
+  "lambda_shared": 10.0,
+  "lambda_deviation": 1.0,
+  "learning_rate": 0.25,
+  "epochs": 25,
+  "steps_per_epoch": 400,
+  "cv_folds": 5,
+  "threshold_tpr": 0.95,
+  "min_holdings_for_own_threshold": 5,
+  "min_labels_to_route": 200,
+  "max_training_labels": 300_000,
+  "max_label_weight": 100.0,
+  "collection_coverage": 0.95,
+  "false_empty_rate": 0.129,
+  "min_recoveries_to_estimate_f": 10,
+  "verify_tolerance": 0.02,
+  "verify_delay_seconds": 60,
+  "audit_rate": 0.05,
+  "explore_rate": 0.02,
+}
+
+SHIPPED_MODEL_DIR = REPO_ROOT / "model"
+WEB_START_YEAR = 1991
+
+DECLARATION_FEATURES = (
+  "in_scope", "out_of_scope", "country_match", "legal_deposit_in_scope", "other_country", "selective_only",
+)
+DECLARATION_PRIORS = np.array([3.0, -3.0, 1.5, 0.7, -1.2, -0.7])
+
+_CCTLD_TO_COUNTRY = {"uk": "GB", "gb": "GB"}
+_TOKEN_SPLIT = re.compile(r"[^a-z0-9À-￿]+")
+_FILE_EXTENSION = re.compile(r"\.[a-z0-9]{2,5}$", re.I)
+_IP_HOST = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
+_WWW_HOST = re.compile(r"^www\d?\.")
+
+
+def _fnv(text: str) -> int:
+  h = 0x811c9dc5
+  for ch in text:
+    h = ((h ^ ord(ch)) * 0x01000193) & 0xFFFFFFFF
+  return h
+
+
+def _suffix_and_registrable(host: str) -> tuple[str, str]:
+  ext = _tld_extract(host)
+  suffix = ext.suffix or host.rsplit(".", 1)[-1]
+  labels, n = host.split("."), len(suffix.split("."))
+  return suffix, ".".join(labels[-(n + 1):]) if len(labels) > n else host
+
+
+def uri_features(url: str) -> tuple[np.ndarray, np.ndarray]:
+  try:
+    parts = urlsplit(url if re.match(r"^[a-z]+://", url, re.I) else "http://" + url)
+    port = parts.port
+  except ValueError:
+    return np.zeros(0, dtype=np.int64), np.zeros(0)
+  host = (parts.hostname or "").lower()
+  path = parts.path or "/"
+  query = parts.query
+  bare = (host + path + ("?" + query if query else "")).lower()
+  suffix, registrable = _suffix_and_registrable(host)
+  sub = host[: -len(registrable) - 1] if len(host) > len(registrable) else ""
+
+  def scaled(x: int) -> float:
+    return math.log1p(x) / 4
+
+  counts = {
+    "len(url)": scaled(len(bare)), "len(host)": scaled(len(host)), "len(path)": scaled(len(path)),
+    "len(query)": scaled(len(query)), "count(., host)": scaled(host.count(".")),
+    "count(., path)": scaled(path.count(".")), "count(/, path)": scaled(path.rstrip("/").count("/")),
+    "count(-, host)": scaled(host.count("-")), "count(-, path)": scaled(path.count("-")),
+    "digits(host)": scaled(sum(c.isdigit() for c in host)), "digits(path)": scaled(sum(c.isdigit() for c in path)),
+    "params": scaled(len(query.split("&")) if query else 0),
+    "subdomain labels": scaled(len(sub.split(".")) if sub else 0),
+    "www": float(bool(_WWW_HOST.match(host))), "ip host": float(bool(_IP_HOST.match(host))),
+    "port": float(port is not None and port != {"http": 80, "https": 443}.get(parts.scheme)),
+    "file extension": float(bool(_FILE_EXTENSION.search(path))),
+    "entry point": float(path == "/" and not query), "https": float(parts.scheme == "https"),
+  }
+  tokens = list(dict.fromkeys(t for t in _TOKEN_SPLIT.split(bare) if t and len(t) <= 40))
+  grams = list(dict.fromkeys(bare[i:i + 3] for i in range(len(bare) - 2)))
+  names = [f"c:{k}" for k, v in counts.items() if v] + [f"psl:{suffix}"]
+  values = [v for v in counts.values() if v] + [1.0]
+  for prefix, items in (("t:", tokens), ("g:", grams)):
+    weight = 1 / math.sqrt(max(1, len(items)))
+    names += [prefix + item for item in items]
+    values += [weight] * len(items)
+  mask = (1 << ROUTING_SETTINGS["hash_bits"]) - 1
+  return np.array([_fnv(n) & mask for n in names], dtype=np.int64), np.array(values)
+
+
+def declaration_vector(host: str, manifest: dict | None) -> np.ndarray:
+  s = np.zeros(len(DECLARATION_FEATURES))
+  if not manifest:
+    return s
+  domains = manifest.get("domains") or []
+  countries = manifest.get("countries") or []
+  crawl = manifest.get("crawl") or []
+  bulk = "bulk" in crawl
+  domain_crawl = "national_domain" in crawl or "regional_domain" in crawl
+  inside = any(_in_domain(host, d) for d in domains)
+  tld = _suffix_and_registrable(host)[0].rsplit(".", 1)[-1]
+  country = _CCTLD_TO_COUNTRY.get(tld, tld.upper()) if re.fullmatch(r"[a-z]{2}", tld) else None
+  country_match = bool(country and country in countries and not domains)
+  s[0] = inside
+  s[1] = bool(domains) and not inside
+  s[2] = country_match
+  s[3] = bool(manifest.get("legal_deposit")) and (inside or country_match)
+  s[4] = bool(not bulk and domain_crawl and not domains and country and countries and country not in countries)
+  s[5] = bool(crawl) and not bulk and not domain_crawl
+  return s
+
+
+def prior_bias(manifest: dict | None) -> float:
+  bulk = "bulk" in ((manifest or {}).get("crawl") or [])
+  return ROUTING_SETTINGS["prior_bias_bulk" if bulk else "prior_bias_other"]
+
+
+def _verify_threshold(f: float, q: float = ROUTING_SETTINGS["verify_tolerance"]) -> float:
+  return q / (f * (1 - q) + q)
+
+
+def _sigmoid(z):
+  return 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
+
+
+@dataclass
+class RouterModel:
+  archives: list[str]
+  b: np.ndarray
+  W: np.ndarray
+  theta: np.ndarray
+  delta: np.ndarray
+  thresholds: dict[str, float]
+  pooled_threshold: float | None
+  collections: dict[str, list[str]]
+  false_empty_rate: float
+  n_labels: int
+  trained_at: str
+  report: dict
+
+  def save(self, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+      "archives": self.archives, "thresholds": self.thresholds, "pooled_threshold": self.pooled_threshold,
+      "collections": self.collections, "false_empty_rate": self.false_empty_rate,
+      "n_labels": self.n_labels, "trained_at": self.trained_at, "report": self.report,
+      "hash_bits": ROUTING_SETTINGS["hash_bits"], "declaration_features": list(DECLARATION_FEATURES),
+    }
+    tmp = path.with_name(path.name + ".tmp.npz")
+    np.savez_compressed(tmp, b=self.b, W=self.W.astype(np.float16), theta=self.theta, delta=self.delta,
+                        meta=np.array(json.dumps(meta)))
+    os.replace(tmp, path)
+
+  @classmethod
+  def load(cls, path: Path) -> "RouterModel | None":
+    if not Path(path).exists():
+      return None
+    with np.load(path, allow_pickle=False) as data:
+      meta = json.loads(str(data["meta"]))
+      if (meta.get("hash_bits") != ROUTING_SETTINGS["hash_bits"]
+          or meta.get("declaration_features") != list(DECLARATION_FEATURES)):
+        return None
+      return cls(
+        archives=meta["archives"], b=data["b"], W=data["W"].astype(np.float32), theta=data["theta"],
+        delta=data["delta"], thresholds=meta["thresholds"], pooled_threshold=meta["pooled_threshold"],
+        collections=meta["collections"], false_empty_rate=meta["false_empty_rate"],
+        n_labels=meta["n_labels"], trained_at=meta["trained_at"], report=meta.get("report", {}),
+      )
+
+
+def router_model_path(output_dir: Path) -> Path:
+  return Path(output_dir) / "router" / "model.npz"
+
+
+def load_router_model(output_dir: Path) -> RouterModel | None:
+  return RouterModel.load(router_model_path(output_dir)) or RouterModel.load(SHIPPED_MODEL_DIR / "model.npz")
+
+
+class _TrainingSet:
+
+  def __init__(self, urls: list[str], archive_idx: np.ndarray, y: np.ndarray, w: np.ndarray,
+               manifests: list[dict | None]):
+    self.n = len(urls)
+    features: dict[str, tuple] = {}
+    declarations: dict[tuple[str, int], np.ndarray] = {}
+    ptr = np.zeros(self.n + 1, dtype=np.int64)
+    cols, vals = [], []
+    self.S = np.zeros((self.n, len(DECLARATION_FEATURES)))
+    for i, (url, a) in enumerate(zip(urls, archive_idx)):
+      if url not in features:
+        features[url] = uri_features(url)
+      idx, val = features[url]
+      cols.append(idx)
+      vals.append(val)
+      ptr[i + 1] = ptr[i] + len(idx)
+      key = (_hostname(url), int(a))
+      if key not in declarations:
+        declarations[key] = declaration_vector(key[0], manifests[a])
+      self.S[i] = declarations[key]
+    self.ptr = ptr
+    self.cols = np.concatenate(cols) if cols else np.zeros(0, dtype=np.int64)
+    self.vals = np.concatenate(vals) if vals else np.zeros(0)
+    self.arch = np.asarray(archive_idx, dtype=np.int64)
+    self.y = np.asarray(y, dtype=np.float64)
+    self.w = np.asarray(w, dtype=np.float64)
+
+  def rows(self, r: np.ndarray):
+    starts, lens = self.ptr[r], self.ptr[r + 1] - self.ptr[r]
+    rowid = np.repeat(np.arange(len(r)), lens)
+    pos = np.repeat(starts - np.cumsum(lens) + lens, lens) + np.arange(lens.sum())
+    return rowid, self.cols[pos], self.vals[pos]
+
+
+def _logits(ts: _TrainingSet, r: np.ndarray, b, W, theta, delta):
+  rowid, cols, vals = ts.rows(r)
+  a = ts.arch[r]
+  D = W.shape[1]
+  flat = a[rowid] * D + cols
+  z = b[a] + np.bincount(rowid, weights=W.ravel()[flat] * vals, minlength=len(r)) \
+    + (ts.S[r] * (theta + delta[a])).sum(axis=1)
+  return z, rowid, flat, vals
+
+
+def _fit(ts: _TrainingSet, priors: np.ndarray, rows: np.ndarray, settings: dict = ROUTING_SETTINGS, seed: int = 7):
+  A, D = len(priors), 1 << settings["hash_bits"]
+  b, theta = priors.astype(np.float64).copy(), DECLARATION_PRIORS.astype(np.float64).copy()
+  W = np.zeros((A, D), dtype=np.float32)
+  delta = np.zeros((A, len(DECLARATION_FEATURES)))
+  Gb, Gt, Gd = np.full(A, 1e-8), np.full_like(theta, 1e-8), np.full_like(delta, 1e-8)
+  Gw = np.full(A * D, 1e-8, dtype=np.float32)
+  Wf, lr = W.ravel(), settings["learning_rate"]
+  w = ts.w[rows]
+  per_archive = np.maximum(np.bincount(ts.arch[rows], weights=w, minlength=A), 1e-9)
+  total = max(w.sum(), 1e-9)
+  bs = max(16, math.ceil(len(rows) / settings["steps_per_epoch"]))
+  rng = np.random.default_rng(seed)
+
+  def step(param, G, g):
+    G += g * g
+    param -= lr * g / np.sqrt(G)
+
+  for _ in range(settings["epochs"]):
+    order = rows[rng.permutation(len(rows))]
+    for start in range(0, len(order), bs):
+      r = order[start:start + bs]
+      a, wr = ts.arch[r], ts.w[r]
+      z, rowid, flat, vals = _logits(ts, r, b, W, theta, delta)
+      e = (_sigmoid(z) - ts.y[r]) * wr
+      share = wr / per_archive[a]
+      gb = np.bincount(a, weights=e + settings["lambda_bias"] * share * (b[a] - priors[a]), minlength=A)
+      step(b, Gb, gb)
+      gt = (e[:, None] * ts.S[r]).sum(axis=0) + settings["lambda_shared"] * wr.sum() / total * (theta - DECLARATION_PRIORS)
+      step(theta, Gt, gt)
+      gd = np.zeros_like(delta)
+      np.add.at(gd, a, e[:, None] * ts.S[r] + settings["lambda_deviation"] * share[:, None] * delta[a])
+      step(delta, Gd, gd)
+      uniq, inv = np.unique(flat, return_inverse=True)
+      gw = np.bincount(inv, weights=e[rowid] * vals) + \
+        settings["lambda_uri"] * np.bincount(inv, weights=share[rowid]) * Wf[uniq]
+      gw = gw.astype(np.float32)
+      Gw[uniq] += gw * gw
+      Wf[uniq] -= lr * gw / np.sqrt(Gw[uniq])
+  return b, W, theta, delta
+
+
+def _threshold(scores: np.ndarray, tpr: float, minimum: int) -> float | None:
+  held = np.sort(scores)
+  if len(held) < minimum:
+    return None
+  k = math.floor((1 - tpr) * len(held))
+  return float(max(0.0, held[min(k, len(held) - 1)] - 1e-9))
+
+
+def _weighted_auc(scores: np.ndarray, y: np.ndarray, w: np.ndarray) -> float | None:
+  pos = y > 0.5
+  if not pos.any() or pos.all():
+    return None
+  order = np.argsort(scores, kind="mergesort")
+  s, yy, ww = scores[order], y[order] > 0.5, w[order]
+  _, first = np.unique(s, return_index=True)
+  bounds = list(first) + [len(s)]
+  below, num = 0.0, 0.0
+  for lo, hi in zip(bounds[:-1], bounds[1:]):
+    wp, wn = ww[lo:hi][yy[lo:hi]].sum(), ww[lo:hi][~yy[lo:hi]].sum()
+    num += wp * (below + 0.5 * wn)
+    below += wn
+  return float(num / (w[pos].sum() * w[~pos].sum()))
+
+
+def _route_collections(held_by_pair: list[set[str]], settings: dict = ROUTING_SETTINGS) -> list[str] | None:
+  holdings = [h for h in held_by_pair if h]
+  if not holdings:
+    return None
+  target = math.ceil(settings["collection_coverage"] * len(holdings))
+  chosen: list[str] = []
+  covered = [False] * len(holdings)
+  while sum(covered) < target:
+    counts: dict[str, int] = {}
+    for done, h in zip(covered, holdings):
+      if not done:
+        for c in h:
+          counts[c] = counts.get(c, 0) + 1
+    if not counts:
+      break
+    best = max(sorted(counts), key=counts.get)
+    chosen.append(best)
+    covered = [done or best in h for done, h in zip(covered, holdings)]
+  return chosen
+
+
+_LABEL_COLUMNS = "url, archive, holds, weight, first_pass_empty, recovered, collections_held"
+
+
+def _read_training_labels(output_dir: Path, limit: int) -> list[tuple]:
+  con = duckdb.connect()
+  sources = []
+  shipped = SHIPPED_MODEL_DIR / "labels.parquet"
+  if shipped.exists():
+    sources.append(f"SELECT {_LABEL_COLUMNS}, TIMESTAMP '1970-01-01' AS label_time FROM read_parquet('{shipped}')")
+  if has_rows(output_dir, "labels"):
+    labels = table_dir(output_dir, "labels") / "*.parquet"
+    urls = table_dir(output_dir, "urls") / "*.parquet"
+    sources.append(f"""
+      SELECT u.original_url AS url, l.archive, l.holds, l.weight, l.first_pass_empty, l.recovered,
+             l.collections_held, l.label_time
+      FROM read_parquet('{labels}') l JOIN read_parquet('{urls}') u USING (url_id)
+      WHERE l.verified""")
+  if not sources:
+    return []
+  return con.execute(f"""
+    SELECT {_LABEL_COLUMNS} FROM (
+      SELECT *, row_number() OVER (PARTITION BY url, archive ORDER BY label_time DESC) AS rn
+      FROM ({' UNION ALL '.join(sources)})
+    ) WHERE rn = 1 ORDER BY hash(url || archive) LIMIT {int(limit)}
+  """).fetchall()
+
+
+def train_router(output_dir: Path, registry_dir: Path = REGISTRY_DIR,
+                 settings: dict = ROUTING_SETTINGS, save_to: Path | None = None) -> RouterModel | None:
+  rows = _read_training_labels(output_dir, settings["max_training_labels"])
+  if not rows:
+    return None
+  manifests_by_name = {
+    wc.name: wc.extra["registry_entry"].get("manifest") for wc in archive_witnesses(registry_dir)
+  }
+  rows = [r for r in rows if r[1] in manifests_by_name]
+  archives = sorted(manifests_by_name)
+  index = {name: i for i, name in enumerate(archives)}
+  manifests = [manifests_by_name[name] for name in archives]
+  priors = np.array([prior_bias(m) for m in manifests])
+  urls = [r[0] for r in rows]
+  arch = np.array([index[r[1]] for r in rows], dtype=np.int64)
+  y = np.array([1.0 if r[2] else 0.0 for r in rows])
+  w = np.minimum(np.array([float(r[3] or 1.0) for r in rows]), settings["max_label_weight"])
+  ts = _TrainingSet(urls, arch, y, w, manifests)
+
+  groups = sorted({_suffix_and_registrable(_hostname(u))[1] for u in urls}, key=_fnv)
+  fold_of = {g: i % settings["cv_folds"] for i, g in enumerate(groups)}
+  folds = np.array([fold_of[_suffix_and_registrable(_hostname(u))[1]] for u in urls])
+  held = np.full(ts.n, np.nan)
+  for k in range(settings["cv_folds"]):
+    test, train = np.flatnonzero(folds == k), np.flatnonzero(folds != k)
+    if len(test) and len(train):
+      b, W, theta, delta = _fit(ts, priors, train, settings)
+      held[test] = _sigmoid(_logits(ts, test, b, W, theta, delta)[0])
+
+  pos = y > 0.5
+  tpr = settings["threshold_tpr"]
+  pooled = _threshold(held[pos], tpr, 3)
+  thresholds: dict[str, float] = {}
+  for name, i in index.items():
+    mine = arch == i
+    if (mine & pos).sum() >= settings["min_holdings_for_own_threshold"]:
+      thresholds[name] = _threshold(held[mine & pos], tpr, 1)
+
+  b, W, theta, delta = _fit(ts, priors, np.arange(ts.n), settings)
+
+  collections: dict[str, list[str]] = {}
+  for name in archives:
+    if len((manifests_by_name[name] or {}).get("collections") or []) < 2:
+      continue
+    chosen = _route_collections([set(filter(None, (r[6] or "").split(","))) for r in rows if r[1] == name and r[2]])
+    if chosen:
+      collections[name] = chosen
+
+  recovered = [r for r in rows if r[5]]
+  f = settings["false_empty_rate"]
+  if len(recovered) >= settings["min_recoveries_to_estimate_f"]:
+    f = min(0.5, max(0.01, len(recovered) / max(1, int(pos.sum()))))
+
+  report = _router_report(ts, held, archives, priors, thresholds, pooled)
+  report.update({"labels": ts.n, "holdings": int(pos.sum()), "false_empty_rate": f})
+  model = RouterModel(
+    archives=archives, b=b, W=W, theta=theta, delta=delta, thresholds=thresholds, pooled_threshold=pooled,
+    collections=collections, false_empty_rate=f, n_labels=ts.n,
+    trained_at=datetime.now(timezone.utc).isoformat(), report=report,
+  )
+  model.save(save_to or router_model_path(output_dir))
+  return model
+
+
+def _router_report(ts, held, archives, priors, thresholds, pooled) -> dict:
+  y, w, arch = ts.y, ts.w, ts.arch
+  rate = np.array([y[arch == i].mean() if (arch == i).any() else 0.0 for i in range(len(archives))])
+  baselines = {
+    "model": held,
+    "manifest_only": _sigmoid(priors[arch] + ts.S @ DECLARATION_PRIORS),
+    "popularity": rate[arch],
+  }
+  report: dict = {}
+  for name, scores in baselines.items():
+    per = [a for i in range(len(archives)) if (a := _weighted_auc(scores[arch == i], y[arch == i], w[arch == i])) is not None]
+    report[f"auc_{name}"] = round(_weighted_auc(scores, y, w) or 0.5, 3)
+    report[f"macro_auc_{name}"] = round(float(np.mean(per)), 3) if per else None
+  cut = np.array([thresholds.get(a, pooled if pooled is not None else -1.0) for a in archives])[arch]
+  routed = held >= cut
+  pos = y > 0.5
+  report["routed_recall"] = round(float((w * routed * pos).sum() / max((w * pos).sum(), 1e-9)), 4)
+  report["routed_request_share"] = round(float((w * routed).sum() / max(w.sum(), 1e-9)), 4)
+  return report
+
+
+class Router:
+
+  def __init__(self, witness_configs: list[WitnessConfig], model: RouterModel | None,
+               period: tuple[int, int] | None = None, settings: dict = ROUTING_SETTINGS):
+    self.settings = settings
+    self.names = [wc.name for wc in witness_configs if wc.adapter == "WebArchiveAdapter"]
+    self.index = {name: i for i, name in enumerate(self.names)}
+    self.entries = {wc.name: wc.extra["registry_entry"] for wc in witness_configs if wc.name in self.index}
+    self.manifests = [self.entries[n].get("manifest") for n in self.names]
+    self.model = model
+    self.trained = model is not None and model.n_labels >= settings["min_labels_to_route"]
+    A, D = len(self.names), 1 << settings["hash_bits"]
+    self.b = np.array([prior_bias(m) for m in self.manifests])
+    self.W = np.zeros((A, D), dtype=np.float32)
+    self.theta = DECLARATION_PRIORS.astype(np.float64).copy()
+    self.delta = np.zeros((A, len(DECLARATION_FEATURES)))
+    self.threshold = np.full(A, -1.0)
+    if model is not None:
+      self.theta = np.asarray(model.theta, dtype=np.float64)
+      known = {name: i for i, name in enumerate(model.archives)}
+      for name, i in self.index.items():
+        j = known.get(name)
+        if j is not None:
+          self.b[i], self.W[i], self.delta[i] = model.b[j], model.W[j], model.delta[j]
+        cut = model.thresholds.get(name, model.pooled_threshold)
+        if cut is not None:
+          self.threshold[i] = cut
+    self.false_empty_rate = model.false_empty_rate if model is not None else settings["false_empty_rate"]
+    self.verify_p = _verify_threshold(self.false_empty_rate, settings["verify_tolerance"])
+    self.period = period or (WEB_START_YEAR, datetime.now(timezone.utc).year)
+    self.coverage = np.array([self._coverage_share(m) for m in self.manifests])
+    self._collections = {name: self._collections_for(name) for name in self.names}
+    self._last_host, self._last_S = None, None
+
+  def _overlap(self, start: int | None, end: int | None) -> float:
+    p0, p1 = self.period
+    lo = (start if start is not None else p0) - 1
+    hi = (end if end is not None else datetime.now(timezone.utc).year) + 1
+    return max(0.0, (min(p1, hi) - max(p0, lo) + 1) / (p1 - p0 + 1))
+
+  def _coverage_share(self, manifest: dict | None) -> float:
+    if not manifest:
+      return 1.0
+    return self._overlap(manifest.get("coverage_start"), manifest.get("coverage_end"))
+
+  def _collections_for(self, name: str) -> list[str] | None:
+    entry = self.entries[name]
+    declared = entry.get("collections") or []
+    if len(declared) < 2:
+      return None
+    dates = {c["id"]: c for c in ((entry.get("manifest") or {}).get("collections") or [])}
+    in_period = [c for c in declared if c not in dates or self._overlap(dates[c]["start"], dates[c]["end"]) > 0]
+    routed = self.model.collections.get(name) if self.model is not None else None
+    if routed:
+      in_period = [c for c in in_period if c in routed] or in_period
+    return in_period or declared
+
+  def collections(self, name: str) -> list[str] | None:
+    return self._collections.get(name)
+
+  def _declarations(self, host: str) -> np.ndarray:
+    if host != self._last_host:
+      self._last_host = host
+      self._last_S = (np.stack([declaration_vector(host, m) for m in self.manifests])
+                      if self.names else np.zeros((0, len(DECLARATION_FEATURES))))
+    return self._last_S
+
+  def probabilities(self, url: str) -> np.ndarray:
+    idx, vals = uri_features(url)
+    S = self._declarations(_hostname(url))
+    z = self.b + self.W[:, idx] @ vals + (S * (self.theta + self.delta)).sum(axis=1)
+    return _sigmoid(z)
+
+  def p(self, url: str, name: str) -> float:
+    return float(self.probabilities(url)[self.index[name]])
+
+  def route(self, url: str) -> np.ndarray:
+    if not self.trained:
+      return self.coverage > 0
+    return (self.probabilities(url) >= self.threshold) & (self.coverage > 0)
+
+  def route_bits(self, urls: list[str]) -> dict[str, bytearray]:
+    bits = {name: bytearray((len(urls) + 7) // 8) for name in self.names}
+    for i, url in enumerate(urls):
+      for col in np.flatnonzero(self.route(url)):
+        _set_bit(bits[self.names[col]], i)
+    return bits
+
+
+def _draw(*parts: str) -> float:
+  return zlib.crc32("|".join(parts).encode("utf-8")) / 2**32
+
 
 # ------------------- Stage 2 -------------------
 
@@ -1979,7 +2573,7 @@ def _raw_for_storage(raw: Any) -> Any:
 def _raw_is_empty(payload: Any) -> bool:
   if isinstance(payload, list):
     return all(
-      not (isinstance(item, (tuple, list)) and len(item) == 2 and str(item[1]).strip())
+      not (isinstance(item, (tuple, list)) and len(item) >= 2 and str(item[1]).strip())
       for item in payload
     )
   return payload is None
@@ -2057,7 +2651,8 @@ def build_runtimes(witness_configs: list[WitnessConfig], breaker_cfg: dict) -> d
 _UNEXPECTED_ERRORS = [0]
 
 
-def _process_unit(uid, witness, original_url, runtime, raw_store, store) -> dict:
+def _process_unit(uid, witness, original_url, runtime, raw_store, store,
+                  collections: list[str] | None = None, fresh: bool = False) -> dict:
   breaker = runtime.breaker
   if breaker.is_open:
     if not breaker.ready_for_health_check():
@@ -2077,7 +2672,7 @@ def _process_unit(uid, witness, original_url, runtime, raw_store, store) -> dict
   unexpected = False
   result = None
   try:
-    raw = runtime.adapter.query(original_url)
+    raw = runtime.adapter.query(original_url, collections=collections, fresh=fresh)
     result = runtime.adapter.parse(original_url, raw)
   except WitnessError as exc:
     error = exc
@@ -2177,6 +2772,14 @@ def _witness_concurrency_cap(min_interval: float, timeout_seconds: float = 20.0)
 _SKIP_SLICE = 50_000
 
 
+def _set_bit(bits: bytearray, i: int) -> None:
+  bits[i >> 3] |= 1 << (i & 7)
+
+
+def _has_bit(bits: bytearray, i: int) -> bool:
+  return bool(bits[i >> 3] >> (i & 7) & 1)
+
+
 def _load_done_bits(store: CheckpointStore, url_ids: list[str], witnesses: list[str]) -> dict[str, bytearray]:
   size = (len(url_ids) + 7) // 8
   bits = {w: bytearray(size) for w in witnesses}
@@ -2186,7 +2789,7 @@ def _load_done_bits(store: CheckpointStore, url_ids: list[str], witnesses: list[
       continue
     i = bisect.bisect_left(url_ids, uid)
     if i < len(url_ids) and url_ids[i] == uid:
-      flags[i >> 3] |= 1 << (i & 7)
+      _set_bit(flags, i)
   return bits
 
 
@@ -2213,6 +2816,9 @@ def run_witnesses(
   stop_early_threshold: int | None = None,
   history: str = "full",
   retry_failed: bool = False,
+  routing: bool = True,
+  verify: bool = True,
+  period: tuple[int, int] | None = None,
 ) -> dict:
   flush_every = flush_every or OUTPUT_SETTINGS["flush_rows"]
   flush_interval = OUTPUT_SETTINGS["flush_interval_seconds"]
@@ -2226,6 +2832,10 @@ def run_witnesses(
     ]
   witness_configs = [replace(wc, extra={**wc.extra, "history": history}) for wc in witness_configs]
   runtimes = build_runtimes(witness_configs, CIRCUIT_BREAKER_SETTINGS)
+  archive_names = [w for w, rt in runtimes.items() if isinstance(rt.adapter, WebArchiveAdapter)]
+  router = None
+  if archive_names and (routing or verify):
+    router = Router([runtimes[w].config for w in archive_names], load_router_model(output_dir), period=period)
 
   if num_shards > 1:
     urls = {uid: u for uid, u in urls.items() if _url_shard(uid, num_shards) == shard}
@@ -2242,7 +2852,7 @@ def run_witnesses(
   if retry_failed:
     cleared = store.clear_permanent_failures(witness_names)
     if cleared:
-      logging.getLogger(__name__).info(
+      logger.info(
         "run: --retry cleared %d permanently-failed checkpoint(s) for %s; "
         "retrying them this run.", cleared, ", ".join(witness_names),
       )
@@ -2263,7 +2873,28 @@ def run_witnesses(
   marks: list[tuple[str, str, str, str | None]] = []
   summary = {"queried": 0, "success": 0, "retried": 0, "permanent_failure": 0,
        "skipped_circuit_open": 0, "skipped_early_stop": 0, "unexpected_errors": 0,
-       "abandoned_witnesses": 0}
+       "abandoned_witnesses": 0, "skipped_routed": 0, "explored": 0, "verified_empty": 0,
+       "recovered_by_verification": 0}
+  label_buffer: list[dict] = []
+
+  route_bits: dict[str, bytearray] = {}
+  if router is not None and routing and router.trained:
+    logger.info("routing %d URLs with a model trained on %d labels", len(url_ids), router.model.n_labels)
+    route_bits = router.route_bits([urls[uid] for uid in url_ids])
+  elif router is not None and routing:
+    logger.info("routing: no trained model yet, so every archive is queried")
+  if router is not None and verify:
+    logger.info("verification: re-querying empty responses when p >= %.3f (f=%.3f, q=%.2f)",
+                router.verify_p, router.false_empty_rate, ROUTING_SETTINGS["verify_tolerance"])
+
+  def selection(w: str, uid: str) -> tuple[str, float]:
+    if w not in route_bits:
+      return "all", 1.0
+    if _has_bit(route_bits[w], bisect.bisect_left(url_ids, uid)):
+      return "routed", 1.0
+    return "explore", 1.0 / ROUTING_SETTINGS["explore_rate"]
+
+  verifying: dict[tuple[str, str], dict] = {}
   last_flush_at = time.monotonic()
 
   def flush():
@@ -2275,6 +2906,9 @@ def run_witnesses(
     if cap_buffer:
       append_rows(output_dir, "captures", cap_buffer)
       cap_buffer.clear()
+    if label_buffer:
+      append_rows(output_dir, "labels", label_buffer)
+      label_buffer.clear()
     store.mark_many(marks)
     marks.clear()
     last_flush_at = time.monotonic()
@@ -2309,12 +2943,17 @@ def run_witnesses(
       uid = url_ids[i]
       if n % _SKIP_SLICE == _SKIP_SLICE - 1:
         yield None
-      if bits[i >> 3] >> (i & 7) & 1:
+      if _has_bit(bits, i):
         continue
       if _resolved(uid):
         marks.append((uid, w, SKIPPED_EARLY_STOP, None))
         summary["skipped_early_stop"] += 1
         continue
+      if w in route_bits and not _has_bit(route_bits[w], i):
+        if _draw(uid, w, "explore") >= ROUTING_SETTINGS["explore_rate"]:
+          summary["skipped_routed"] += 1
+          continue
+        summary["explored"] += 1
       yield uid
 
   pending_iters = {w: pending_for(w) for w in witness_names}
@@ -2343,7 +2982,7 @@ def run_witnesses(
   if max_workers is None:
     if recommended_workers > auto_cap:
       max_workers = auto_cap
-      logging.getLogger(__name__).warning(
+      logger.warning(
         "run: witnesses could use up to %d threads total across %d witnesses, but "
         "auto-sizing caps this at %d threads by default to stay well inside typical "
         "per-user thread/file-descriptor limits on a shared HPC node. The busiest "
@@ -2354,20 +2993,20 @@ def run_witnesses(
       )
     else:
       max_workers = recommended_workers
-      logging.getLogger(__name__).info(
+      logger.info(
         "run: auto-sizing the worker pool to %d threads across %d witnesses (pass "
         "--workers to override; each witness's own rate limit is still the real ceiling).",
         max_workers, len(witness_names),
       )
   elif max_workers < recommended_workers:
-    logging.getLogger(__name__).info(
+    logger.info(
       "run: %d witnesses want up to %d worker slots total to each reach its own "
       "configured rate; --workers is %d, so the busiest witnesses will fall behind "
       "their allowance. Raise --workers to >= %d for full throughput.",
       len(witness_names), recommended_workers, max_workers, recommended_workers,
     )
   if max_workers > CONCURRENCY_SETTINGS["warn_total_threads"]:
-    logging.getLogger(__name__).warning(
+    logger.warning(
       "run: %d worker threads in a single process is a lot; consider --shard i/n to "
       "spread the work over several processes.", max_workers,
     )
@@ -2402,7 +3041,10 @@ def run_witnesses(
     return uid if uid is not None else ""
 
   def submit(w: str, uid: str, probe: bool) -> None:
-    fut = executor.submit(_process_unit, uid, w, urls[uid], runtimes[w], raw_store, store)
+    collections = router.collections(w) if router is not None and w in router.index else None
+    fresh = (w, uid) in verifying
+    fut = executor.submit(_process_unit, uid, w, urls[uid], runtimes[w], raw_store, store,
+                          collections, fresh)
     in_flight[fut] = (w, uid, probe)
     inflight[w] += 1
     if probe:
@@ -2455,6 +3097,45 @@ def run_witnesses(
         out.append(f"{w} (retrying after a failure)")
     return out
 
+  def label(w: str, uid: str, result: dict, *, holds: bool, verified: bool, weight: float, p: float,
+            how: str, first_pass_empty: bool = False, recovered: bool = False) -> None:
+    queried = router.collections(w) or runtimes[w].adapter._collection_ids()
+    held = sorted({c.get("collection") or "" for c in result.get("captures", [])} - {""})
+    label_buffer.append({
+      "url_id": uid, "archive": w, "holds": holds, "verified": verified, "weight": weight,
+      "first_pass_empty": first_pass_empty, "recovered": recovered, "p": p, "selection": how,
+      "collections_queried": ",".join(c for c in queried if c), "collections_held": ",".join(held),
+      "label_time": datetime.now(timezone.utc),
+    })
+
+  def verification_step(w: str, uid: str, result: dict) -> bool:
+    key = (w, uid)
+    first = verifying.pop(key, None)
+    if result["outcome"] == "permanent_failure":
+      return False
+    holds = bool(result.get("captures"))
+    if first is not None:
+      summary["verified_empty"] += 1
+      if holds:
+        summary["recovered_by_verification"] += 1
+      label(w, uid, result, holds=holds, verified=True, weight=first["weight"], p=first["p"],
+            how=first["how"], first_pass_empty=True, recovered=holds)
+      return False
+    how, weight = selection(w, uid)
+    p = router.p(urls[uid], w)
+    if holds:
+      label(w, uid, result, holds=True, verified=True, weight=weight, p=p, how=how)
+      return False
+    probable = p >= router.verify_p
+    audit = not probable and _draw(uid, w, "audit") < ROUTING_SETTINGS["audit_rate"]
+    if verify and (probable or audit):
+      verifying[key] = {"p": p, "how": how,
+                        "weight": weight * (1.0 if probable else 1.0 / ROUTING_SETTINGS["audit_rate"])}
+      heapq.heappush(retry_heaps[w], (time.monotonic() + ROUTING_SETTINGS["verify_delay_seconds"], next(seq), uid))
+      return True
+    label(w, uid, result, holds=False, verified=False, weight=weight, p=p, how=how)
+    return False
+
   def handle(fut) -> str:
     nonlocal completed
     w, uid, probe = in_flight.pop(fut)
@@ -2463,6 +3144,10 @@ def run_witnesses(
       probing[w] = False
     result = fut.result()
     outcome = result["outcome"]
+    if router is not None and w in router.index and outcome in ("success", "permanent_failure"):
+      if verification_step(w, uid, result):
+        summary["queried"] += 1
+        return w
     if outcome != "skipped_circuit_open":
       summary["queried"] += 1
     summary[outcome] += 1
@@ -2519,8 +3204,8 @@ def run_witnesses(
         flush()
 
       if now - last_progress_at >= progress_interval:
-        UI.progress(summary, completed + summary["skipped_early_stop"], total_tasks, start_time, tty,
-                    waiting=waiting_on())
+        UI.progress(summary, completed + summary["skipped_early_stop"] + summary["skipped_routed"],
+                    total_tasks, start_time, tty, waiting=waiting_on())
         last_progress_at = now
 
       if now - last_stats_at >= stats_interval:
@@ -2555,7 +3240,8 @@ def run_witnesses(
       st = batcher.stats
       logger.info("%s: %d hosts fetched in %d requests answered %d URLs (%d URLs per-URL, %d hosts too big)",
                   w, st["host_queries"], st["pages"], st["answered"], st["per_url"], st["hosts_too_big"])
-  UI.progress(summary, completed + summary["skipped_early_stop"], total_tasks, start_time, tty, final=True)
+  UI.progress(summary, completed + summary["skipped_early_stop"] + summary["skipped_routed"],
+              total_tasks, start_time, tty, final=True)
   if abandoned:
     UI.log("issue", f"Left for the next run (still unreachable): {', '.join(sorted(abandoned))}")
   unreliable = sorted(
@@ -2580,7 +3266,6 @@ S4_UNRESOLVED = "S4"
 _ALIVE_STATUS = "S0_observed_alive"
 _INACCESSIBLE_STATUS = "terminal_inaccessible"
 
-_TERMINAL_CAPTURE_STATUSES = {204, 400, 404, 410, 500, 501, 502, 503, 523}
 
 
 def _latest_by(items: list[dict], key: str, time_field: str) -> dict[str, dict]:
@@ -2594,7 +3279,7 @@ def _latest_by(items: list[dict], key: str, time_field: str) -> dict[str, dict]:
 
 def _is_terminal_capture(capture: dict) -> bool:
   try:
-    return int(capture.get("status") or "") in _TERMINAL_CAPTURE_STATUSES
+    return int(capture.get("status") or "") in _TERMINAL_INACCESSIBLE
   except ValueError:
     return False
 
@@ -3099,7 +3784,7 @@ class UI:
     rate = done / elapsed
     pct = (done / total * 100) if total else 100.0
     eta = (total - done) / rate if rate > 0 and total > done else 0.0
-    skipped = summary["skipped_circuit_open"] + summary["skipped_early_stop"]
+    skipped = summary["skipped_circuit_open"] + summary["skipped_early_stop"] + summary.get("skipped_routed", 0)
 
     progress_line = f"Progress: {done:,}/{total:,} ({pct:.0f}%)"
     counts_line = (f"Success: {summary['success']:,} · Retried: {summary['retried']:,} · "
@@ -3338,6 +4023,9 @@ def cmd_run(args) -> None:
     details.append(f"shard {shard}/{num_shards}")
   if stop_early:
     details.append(f"stop-early at {stop_early_threshold} inaccessible")
+  routing = not only
+  if routing:
+    details.append("routed")
   if args.retry:
     details.append("retrying past failures")
   details.append("full histories" if args.changes else "first and last captures")
@@ -3352,6 +4040,7 @@ def cmd_run(args) -> None:
     max_workers=args.workers, shard=shard, num_shards=num_shards,
     stop_early=stop_early, stop_early_threshold=stop_early_threshold,
     history=history, retry_failed=args.retry,
+    routing=routing, period=_parse_period(args.period),
   )
   UI.line()
   problems = []
@@ -3361,11 +4050,41 @@ def cmd_run(args) -> None:
     problems.append(f"{summary['unexpected_errors']:,} unexpected {_plural(summary['unexpected_errors'], 'error')} (details in pluto.log)")
   if summary["abandoned_witnesses"]:
     problems.append(f"{summary['abandoned_witnesses']} {_plural(summary['abandoned_witnesses'], 'archive')} left for the next run")
+  if summary["skipped_routed"] or summary["recovered_by_verification"]:
+    UI.log("info", f"Routing skipped {summary['skipped_routed']:,} unlikely archive "
+                   f"{_plural(summary['skipped_routed'], 'query', 'queries')} and found "
+                   f"{summary['recovered_by_verification']:,} {_plural(summary['recovered_by_verification'], 'holding')} "
+                   f"by re-checking empty responses")
   if problems:
     UI.log("issue", "Run finished with issues: " + "; ".join(problems))
   else:
     UI.log("ok", "Run complete. Next: python pluto.py classify")
   UI.line()
+
+
+def _parse_period(spec: str | None) -> tuple[int, int] | None:
+  if not spec:
+    return None
+  start, _, end = spec.strip().partition("-")
+  if not all(part.isdigit() or not part for part in (start, end)) or not (start or end):
+    raise UIError(f"--period {spec!r}: expected YYYY-YYYY, YYYY-, -YYYY or YYYY.")
+  start = int(start or WEB_START_YEAR)
+  end = int(end or (start if "-" not in spec else datetime.now(timezone.utc).year))
+  if start > end:
+    raise UIError(f"--period {spec!r}: start is after end.")
+  return start, end
+
+
+def _update_router(output_dir: Path) -> None:
+  model = train_router(output_dir)
+  if model is None:
+    return
+  r = model.report
+  logger.info("router: %d verified labels, held-out AUC %s (manifest only %s, popularity %s), "
+              "keeps %.1f%% of holdings with %.0f%% of archive queries, f=%.3f",
+              model.n_labels, r.get("auc_model"), r.get("auc_manifest_only"), r.get("auc_popularity"),
+              r.get("routed_recall", 0) * 100, r.get("routed_request_share", 0) * 100, model.false_empty_rate)
+  UI.log("ok", f"Routing model updated from {model.n_labels:,} verified {_plural(model.n_labels, 'answer')}")
 
 
 def cmd_classify(args) -> None:
@@ -3384,6 +4103,7 @@ def cmd_classify(args) -> None:
   UI.log("ok", f"Classified {n:,} {_plural(n, 'URL')}"
          f"{'' if with_changes else ' (lifespan only: S1/S2 need a run with --changes)'}")
   UI.tree(details)
+  _update_router(output_dir)
   UI.line()
 
 
@@ -3400,8 +4120,6 @@ def cmd_list_archives(args) -> None:
 
 
 def cmd_export(args) -> None:
-  import shutil
-
   output_dir = args.output_dir
   out_dir = args.out or (Path(output_dir) / "export")
   out_dir.mkdir(parents=True, exist_ok=True)
@@ -3481,8 +4199,8 @@ def build_parser() -> argparse.ArgumentParser:
          "homepage per subdomain), deep (every archived URL with a path), or a comma-separated "
          "mix. Default: all.")
   p.add_argument("--witnesses", default=None, metavar="IDS",
-    help="Comma-separated witnesses to query, e.g. live_web,ia,arq. Default: all. Also limits "
-         "which archives --scope searches.")
+    help="Comma-separated witnesses to query, e.g. live_web,ia,arq. Default: the archives routing "
+         "predicts hold each URL. Also limits which archives --scope searches.")
   p.add_argument("--limit", type=int, default=None, metavar="N", help="Only query the first N URLs.")
   p.add_argument("--workers", type=int, default=None, metavar="N",
     help="Worker threads. Default: sized automatically from each witness's rate.")
@@ -3498,6 +4216,9 @@ def build_parser() -> argparse.ArgumentParser:
   p.add_argument("--changes", action="store_true",
     help="Fetch each archive's full capture history so content changes (S1/S2) can be detected. "
          "Default: only the first and last capture per archive.")
+  p.add_argument("--period", default=None, metavar="YYYY-YYYY",
+    help="Period of interest for routing: archives (and collections) whose declared coverage misses "
+         "it are not queried, e.g. 2016-2020 or 2010-. Default: all time.")
   p.add_argument("--retry", action="store_true",
     help="Also re-attempt URLs a witness gave up on for good last run (e.g. a live-web check "
          "that never came back cleanly), not just ones it hasn't reached yet. Combine with "
