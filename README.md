@@ -37,14 +37,14 @@
       python pluto.py list-archives
       ```
 
-   2. Run Pluto:
+   2. Run Pluto on a URL list in `input/` (`.txt`, `.csv`, `.tsv`, `.json`, `.xml` sitemap or CDX, optionally gzipped), or on a domain with `--input example.com`:
 
       ```bash
       python pluto.py run
 
       # Flags
 
-      --input <path|domain>           # URL list file/folder or URL; default: input/, e.g. path/to/folder/ or example.com
+      --input <path|domain>           # a domain, e.g. example.com, or a URL list file/folder; default: input/
       --output <path>                 # output directory; default: output/, e.g. path/to/folder/
       --scope <root|hosts|deep|all>   # what to discover for a domain, or filter for a file/folder; default: all = root+hosts+deep
       --changes                       # fetch full capture histories to detect content changes by digest; default: first and last capture only
@@ -54,6 +54,7 @@
       --retry                         # re-attempt witnesses that failed for good last run; pair with --witnesses to retry just one, e.g. --witnesses live_web --retry
       --workers <n>                   # concurrent workers, e.g. 30
       --shard <i>/<n>                 # HPC job shard, e.g. 2/8
+      -v                              # stream logs to the terminal; goes before the command, e.g. python pluto.py -v run
       ```
 
 > [!TIP]
@@ -63,6 +64,10 @@
 
       ```bash
       python pluto.py classify
+
+      # Flags
+
+      --corroboration <n>             # witnesses that must report a URL inaccessible to score it S3 (default: 2)
       ```
 
       Classify writes the results (see below) and assigns every URL one of five states (S0-S4):
