@@ -84,7 +84,7 @@
 
 `classify` writes the results as Parquet files, one per table:
 
-```
+```bash
 output/
 ├── captures.parquet       # one row per archived capture
 ├── events.parquet         # one row per state or content-change event
