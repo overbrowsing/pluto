@@ -272,10 +272,19 @@ TABLES = {
 }
 
 
+RESULT_TABLES = ("urls", "captures", "observations", "events")
+
+
+def work_dir(output_dir: Path) -> Path:
+  path = Path(output_dir) / ".pluto"
+  path.mkdir(parents=True, exist_ok=True)
+  return path
+
+
 def table_dir(output_dir: Path, table: str) -> Path:
   if table not in TABLES:
     raise ValueError(f"unknown table {table!r}; expected one of {sorted(TABLES)}")
-  path = Path(output_dir) / "parquet" / table
+  path = work_dir(output_dir) / f"{table}.parts"
   path.mkdir(parents=True, exist_ok=True)
   return path
 
@@ -303,8 +312,41 @@ def has_rows(output_dir: Path, table: str) -> bool:
 
 
 def init_tables(output_dir: Path) -> None:
+  _move_old_layout(output_dir)
   for table in TABLES:
     table_dir(output_dir, table)
+
+
+def _move_old_layout(output_dir: Path) -> None:
+  old = Path(output_dir) / "parquet"
+  if not old.is_dir():
+    return
+  work = work_dir(output_dir)
+  moves = [(old / t, work / f"{t}.parts") for t in TABLES]
+  moves += [(Path(output_dir) / n, work / n)
+            for n in ("raw", "checkpoints", "checkpoints.db", "history.json", "urls.ready", "pluto.log")]
+  for src, dest in moves:
+    if src.exists() and not dest.exists():
+      os.replace(src, dest)
+  try:
+    old.rmdir()
+  except OSError:
+    pass
+
+
+def write_results(output_dir: Path) -> list[Path]:
+  con = duckdb.connect()
+  written = []
+  for table in RESULT_TABLES:
+    if not has_rows(output_dir, table):
+      continue
+    path = Path(output_dir) / f"{table}.parquet"
+    tmp = path.with_name(path.name + ".tmp")
+    con.execute(f"COPY (SELECT * FROM read_parquet('{table_dir(output_dir, table) / '*.parquet'}')) "
+                f"TO '{tmp}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+    os.replace(tmp, path)
+    written.append(path)
+  return written
 
 # ------------------- Registry -------------------
 
@@ -2026,7 +2068,8 @@ ROUTING_SETTINGS = {
   "explore_rate": 0.02,
 }
 
-SHIPPED_MODEL_DIR = REPO_ROOT / "model"
+MODEL_DIR = REPO_ROOT / "model"
+LEARNED_DIR = MODEL_DIR / "learned"
 WEB_START_YEAR = 1991
 
 DECLARATION_FEATURES = (
@@ -2176,12 +2219,8 @@ class RouterModel:
       )
 
 
-def router_model_path(output_dir: Path) -> Path:
-  return Path(output_dir) / "router" / "model.npz"
-
-
-def load_router_model(output_dir: Path) -> RouterModel | None:
-  return RouterModel.load(router_model_path(output_dir)) or RouterModel.load(SHIPPED_MODEL_DIR / "model.npz")
+def load_router_model() -> RouterModel | None:
+  return RouterModel.load(LEARNED_DIR / "model.npz") or RouterModel.load(MODEL_DIR / "model.npz")
 
 
 class _TrainingSet:
@@ -2319,22 +2358,42 @@ def _route_collections(held_by_pair: list[set[str]], settings: dict = ROUTING_SE
 _LABEL_COLUMNS = "url, archive, holds, weight, first_pass_empty, recovered, collections_held"
 
 
-def _read_training_labels(output_dir: Path, limit: int) -> list[tuple]:
+def keep_learned_labels(output_dir: Path) -> int:
+  if not has_rows(output_dir, "labels"):
+    return 0
+  labels = table_dir(output_dir, "labels") / "*.parquet"
+  urls = table_dir(output_dir, "urls") / "*.parquet"
+  query = f"""
+    SELECT u.original_url AS url, l.archive, l.holds, l.weight, l.first_pass_empty, l.recovered,
+           l.collections_held, l.label_time
+    FROM read_parquet('{labels}') l JOIN read_parquet('{urls}') u USING (url_id)
+    WHERE l.verified"""
+  kept = LEARNED_DIR / "labels"
+  if any(kept.glob("*.parquet")):
+    query = f"""SELECT * FROM ({query}) n
+      ANTI JOIN read_parquet('{kept / "*.parquet"}') o USING (url, archive, label_time)"""
   con = duckdb.connect()
+  new = con.execute(f"SELECT count(*) FROM ({query})").fetchone()[0]
+  if new:
+    kept.mkdir(parents=True, exist_ok=True)
+    part = kept / f"part-{uuid.uuid4().hex}.parquet"
+    tmp = part.with_name(part.name + ".tmp")
+    con.execute(f"COPY ({query}) TO '{tmp}' (FORMAT PARQUET)")
+    os.replace(tmp, part)
+  return new
+
+
+def _read_training_labels(limit: int, learned: bool = True) -> list[tuple]:
   sources = []
-  shipped = SHIPPED_MODEL_DIR / "labels.parquet"
+  shipped = MODEL_DIR / "labels.parquet"
   if shipped.exists():
     sources.append(f"SELECT {_LABEL_COLUMNS}, TIMESTAMP '1970-01-01' AS label_time FROM read_parquet('{shipped}')")
-  if has_rows(output_dir, "labels"):
-    labels = table_dir(output_dir, "labels") / "*.parquet"
-    urls = table_dir(output_dir, "urls") / "*.parquet"
-    sources.append(f"""
-      SELECT u.original_url AS url, l.archive, l.holds, l.weight, l.first_pass_empty, l.recovered,
-             l.collections_held, l.label_time
-      FROM read_parquet('{labels}') l JOIN read_parquet('{urls}') u USING (url_id)
-      WHERE l.verified""")
+  kept = LEARNED_DIR / "labels"
+  if learned and any(kept.glob("*.parquet")):
+    sources.append(f"SELECT {_LABEL_COLUMNS}, label_time FROM read_parquet('{kept / '*.parquet'}')")
   if not sources:
     return []
+  con = duckdb.connect()
   return con.execute(f"""
     SELECT {_LABEL_COLUMNS} FROM (
       SELECT *, row_number() OVER (PARTITION BY url, archive ORDER BY label_time DESC) AS rn
@@ -2343,9 +2402,9 @@ def _read_training_labels(output_dir: Path, limit: int) -> list[tuple]:
   """).fetchall()
 
 
-def train_router(output_dir: Path, registry_dir: Path = REGISTRY_DIR,
-                 settings: dict = ROUTING_SETTINGS, save_to: Path | None = None) -> RouterModel | None:
-  rows = _read_training_labels(output_dir, settings["max_training_labels"])
+def train_router(registry_dir: Path = REGISTRY_DIR, settings: dict = ROUTING_SETTINGS,
+                 learned: bool = True, save_to: Path | None = None) -> RouterModel | None:
+  rows = _read_training_labels(settings["max_training_labels"], learned)
   if not rows:
     return None
   manifests_by_name = {
@@ -2403,7 +2462,7 @@ def train_router(output_dir: Path, registry_dir: Path = REGISTRY_DIR,
     collections=collections, false_empty_rate=f, n_labels=ts.n,
     trained_at=datetime.now(timezone.utc).isoformat(), report=report,
   )
-  model.save(save_to or router_model_path(output_dir))
+  model.save(save_to or LEARNED_DIR / "model.npz")
   return model
 
 
@@ -2583,7 +2642,7 @@ class RawStore:
 
   def __init__(self, output_dir: Path, tag: str = "single", settings: dict = OUTPUT_SETTINGS):
     self.enabled = bool(settings["raw_enabled"])
-    self._root = Path(output_dir) / "raw"
+    self._root = work_dir(output_dir) / "raw"
     self._tag = tag
     self._segment_bytes = settings["raw_segment_bytes"]
     self._compress_level = settings["raw_compress_level"]
@@ -2835,14 +2894,14 @@ def run_witnesses(
   archive_names = [w for w, rt in runtimes.items() if isinstance(rt.adapter, WebArchiveAdapter)]
   router = None
   if archive_names and (routing or verify):
-    router = Router([runtimes[w].config for w in archive_names], load_router_model(output_dir), period=period)
+    router = Router([runtimes[w].config for w in archive_names], load_router_model(), period=period)
 
   if num_shards > 1:
     urls = {uid: u for uid, u in urls.items() if _url_shard(uid, num_shards) == shard}
-    ckpt_path = Path(output_dir) / "checkpoints" / f"shard-{shard:03d}-of-{num_shards:03d}.db"
+    ckpt_path = work_dir(output_dir) / "checkpoints" / f"shard-{shard:03d}-of-{num_shards:03d}.db"
     raw_tag = f"shard-{shard:03d}"
   else:
-    ckpt_path = Path(output_dir) / "checkpoints.db"
+    ckpt_path = work_dir(output_dir) / "checkpoints.db"
     raw_tag = "single"
 
   store = CheckpointStore(ckpt_path)
@@ -3556,7 +3615,7 @@ def classify_all(
   for stale in events_dir.glob("*.staged"):
     stale.unlink()
 
-  tmp_dir = Path(output_dir) / ".duckdb_tmp"
+  tmp_dir = work_dir(output_dir) / "duckdb_tmp"
   tmp_dir.mkdir(parents=True, exist_ok=True)
   con = duckdb.connect()
   con.execute(f"SET temp_directory='{tmp_dir}'")
@@ -3586,6 +3645,8 @@ def classify_all(
       stage_chunk()
   if events:
     stage_chunk()
+  con.close()
+  shutil.rmtree(tmp_dir, ignore_errors=True)
 
   if classified == 0:
     return 0
@@ -3899,8 +3960,8 @@ def _urls_last_activity(output_dir: Path, lock: Path) -> float:
 
 def _ensure_urls(output_dir: Path, input_values, scope_spec: str | None, only_witnesses: str | None) -> bool:
   output_dir = Path(output_dir)
-  ready = output_dir / "urls.ready"
-  lock = output_dir / "urls.building"
+  ready = work_dir(output_dir) / "urls.ready"
+  lock = work_dir(output_dir) / "urls.building"
   waited = False
   built = False
   while not ready.exists():
@@ -3912,7 +3973,7 @@ def _ensure_urls(output_dir: Path, input_values, scope_spec: str | None, only_wi
         waited = True
       if time.time() - _urls_last_activity(output_dir, lock) > _URLS_LOCK_STALE_SECONDS:
         try:
-          os.replace(lock, output_dir / f"urls.building.stale-{os.getpid()}")
+          os.replace(lock, work_dir(output_dir) / f"urls.building.stale-{os.getpid()}")
         except OSError:
           pass
       time.sleep(2)
@@ -3935,7 +3996,7 @@ def _ensure_urls(output_dir: Path, input_values, scope_spec: str | None, only_wi
 
 
 def _read_history(output_dir: Path) -> str | None:
-  path = Path(output_dir) / "history.json"
+  path = work_dir(output_dir) / "history.json"
   try:
     return json.loads(path.read_text(encoding="utf-8")).get("history")
   except (OSError, ValueError):
@@ -3948,7 +4009,7 @@ def _claim_history(output_dir: Path, wanted: str) -> None:
     have = "full histories (--changes)" if existing == "full" else "first and last captures only"
     fix = "add --changes to continue it" if existing == "full" else "drop --changes to continue it"
     raise UIError(f"This output folder already holds {have}; {fix}, or use a new --output.")
-  path = Path(output_dir) / "history.json"
+  path = work_dir(output_dir) / "history.json"
   tmp = path.with_name(f"history.json.{os.getpid()}.tmp")
   tmp.write_text(json.dumps({"history": wanted}), encoding="utf-8")
   os.replace(tmp, path)
@@ -4033,7 +4094,7 @@ def cmd_run(args) -> None:
     details.append(f"{args.workers} workers")
   UI.log("info", f"Running {len(urls):,} {_plural(len(urls), 'URL')} across {len(all_witnesses)} "
                  f"{_plural(len(all_witnesses), 'witness', 'witnesses')} ({', '.join(details)})")
-  UI.leaf(f"Logs: {Path(output_dir) / 'pluto.log'} (add -v to stream them here)")
+  UI.leaf(f"Logs: {work_dir(output_dir) / 'pluto.log'} (add -v to stream them here)")
   summary = run_witnesses(
     urls,
     output_dir=output_dir, only_witnesses=only,
@@ -4076,7 +4137,13 @@ def _parse_period(spec: str | None) -> tuple[int, int] | None:
 
 
 def _update_router(output_dir: Path) -> None:
-  model = train_router(output_dir)
+  try:
+    if not keep_learned_labels(output_dir):
+      return
+    model = train_router()
+  except OSError as exc:
+    logger.warning("router: could not save what it learned to %s: %s", LEARNED_DIR, exc)
+    return
   if model is None:
     return
   r = model.report
@@ -4095,14 +4162,13 @@ def cmd_classify(args) -> None:
   with_changes = _read_history(output_dir) != "lifespan"
   n = classify_all(output_dir, corroboration_threshold=args.corroboration_threshold,
            established_by_archive=established_by_archive, with_changes=with_changes)
-  details = []
+  written = write_results(output_dir)
   if not args.no_summarize:
     path, _ = summarize_urls(output_dir, out_path=None, established_by_archive=established_by_archive)
-    details.append(f"Summary: {path}")
-  details.append(f"Events: {table_dir(output_dir, 'events')}")
+    written.append(path)
   UI.log("ok", f"Classified {n:,} {_plural(n, 'URL')}"
          f"{'' if with_changes else ' (lifespan only: S1/S2 need a run with --changes)'}")
-  UI.tree(details)
+  UI.tree([f"Results: {Path(output_dir).resolve()} ({', '.join(p.name for p in written)})"])
   _update_router(output_dir)
   UI.line()
 
@@ -4116,35 +4182,6 @@ def cmd_list_archives(args) -> None:
     f"{wc.extra['registry_entry']['id']:<{width}}  {wc.extra['registry_entry']['name']}"
     for wc in witnesses
   ])
-  UI.line()
-
-
-def cmd_export(args) -> None:
-  output_dir = args.output_dir
-  out_dir = args.out or (Path(output_dir) / "export")
-  out_dir.mkdir(parents=True, exist_ok=True)
-  con = duckdb.connect()
-
-  UI.line()
-  UI.log("info", "Exporting tables...")
-  rows = []
-  for table in TABLES:
-    glob = str(table_dir(output_dir, table) / "*.parquet")
-    out_path = out_dir / f"{table}.parquet"
-    try:
-      con.execute(f"COPY (SELECT * FROM read_parquet('{glob}')) TO '{out_path}' (FORMAT PARQUET)")
-      n = con.execute(f"SELECT count(*) FROM read_parquet('{glob}')").fetchone()[0]
-    except duckdb.IOException:
-      n = 0
-    rows.append(f"{table}.parquet: {n:,} {_plural(n, 'row')}")
-
-  summary_src = Path(output_dir) / "summary.parquet"
-  if summary_src.exists():
-    shutil.copy2(summary_src, out_dir / "summary.parquet")
-    rows.append("summary.parquet: copied")
-
-  UI.log("ok", f"Exported to {out_dir}")
-  UI.tree(rows)
   UI.line()
 
 
@@ -4231,9 +4268,6 @@ def build_parser() -> argparse.ArgumentParser:
   p.add_argument("--no-summarize", action="store_true", help="Skip writing summary.parquet.")
   p.set_defaults(func=cmd_classify)
 
-  p = sub.add_parser("export", help="Copy every table to a single clean Parquet file per table.")
-  p.add_argument("--out", type=Path, default=None, metavar="PATH", help="Output directory (default: <output>/export).")
-  p.set_defaults(func=cmd_export)
   return parser
 
 
@@ -4245,7 +4279,8 @@ def main(argv: list[str] | None = None) -> int:
     return 0
   output_dir = Path(args.output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
-  handlers: list[logging.Handler] = [logging.FileHandler(output_dir / "pluto.log")]
+  _move_old_layout(output_dir)
+  handlers: list[logging.Handler] = [logging.FileHandler(work_dir(output_dir) / "pluto.log")]
   if args.verbose:
     handlers.append(logging.StreamHandler())
   logging.basicConfig(level=logging.INFO, handlers=handlers, force=True,
