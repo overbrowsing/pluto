@@ -66,6 +66,11 @@ LIVE_WEB_SETTINGS = {
   "timeout_seconds": 10,
   "requests_per_second": 100,
   "breaker_failure_threshold": 200,
+  "per_host_concurrency": 2,
+  "per_host_requests_per_second": 2,
+  "hosts_interleaved": 10_000,
+  "rate_limited_wait_seconds": 60,
+  "max_rate_limited_wait_seconds": 600,
 }
 
 ARCHIVE_REGISTRY_SETTINGS = {
@@ -95,6 +100,7 @@ UNREACHABLE_SETTINGS = {
 }
 
 CONCURRENCY_SETTINGS = {
+  "max_urls_per_host_shard": 50_000,
   "max_threads_per_witness": 128,
   "assumed_latency_fraction_of_timeout": 0.5,
   "warn_total_threads": 1500,
@@ -117,6 +123,7 @@ BATCH_SETTINGS = {
   "cache_rows": 3_000_000,
   "host_failures_before_fallback": 3,
   "page_timeout_seconds": 180,
+  "hosts_in_parallel": 8,
 }
 
 SUSPECT_CDX_CAPS = frozenset({1000, 2000, 5000, 10000, 20000, 25000, 50000, 100000, 150000, 200000, 250000, 300000, 500000, 1000000})
@@ -450,7 +457,7 @@ def _manifest_declarations(archive: dict, entry: dict) -> dict:
   }
 
 
-def import_registry(dest: Path = REGISTRY_DIR, source: Path | None = None) -> int:
+def import_registry(dest: Path = REGISTRY_DIR) -> int:
   import subprocess
   import tempfile
 
@@ -471,8 +478,6 @@ def import_registry(dest: Path = REGISTRY_DIR, source: Path | None = None) -> in
       (archive_dir / "web-archive.txt").write_bytes(content)
     return len(entries)
 
-  if source:
-    return _copy_all(Path(source))
   with tempfile.TemporaryDirectory() as tmp:
     clone_dir = Path(tmp) / "web-archive.txt"
     subprocess.run(["git", "clone", "--depth", "1", UPSTREAM_REGISTRY, str(clone_dir)],
@@ -682,6 +687,51 @@ def _read_prefix(response: requests.Response, limit: int) -> bytes:
   return b"".join(chunks)[:limit]
 
 
+class _HostGate:
+
+  def __init__(self, concurrency: int, requests_per_second: float):
+    self._concurrency = concurrency
+    self._interval = 1.0 / requests_per_second
+    self._lock = threading.Lock()
+    self._hosts: dict[str, list] = {}
+
+  def _entry(self, host: str) -> list:
+    with self._lock:
+      entry = self._hosts.get(host)
+      if entry is None:
+        entry = self._hosts[host] = [threading.Semaphore(self._concurrency), 0.0]
+      return entry
+
+  @contextmanager
+  def slot(self, host: str):
+    entry = self._entry(host)
+    entry[0].acquire()
+    try:
+      with self._lock:
+        now = time.monotonic()
+        wait = max(0.0, entry[1] - now)
+        entry[1] = max(now, entry[1]) + self._interval
+      if wait and _SHUTDOWN.wait(wait):
+        raise _ShuttingDown()
+      yield
+    finally:
+      entry[0].release()
+
+  def back_off(self, host: str, seconds: float) -> None:
+    entry = self._entry(host)
+    with self._lock:
+      entry[1] = max(entry[1], time.monotonic() + seconds)
+
+
+def _retry_after_seconds(value: str | None) -> float:
+  settings = LIVE_WEB_SETTINGS
+  try:
+    seconds = float(value)
+  except (TypeError, ValueError):
+    seconds = settings["rate_limited_wait_seconds"]
+  return min(max(seconds, 1.0), settings["max_rate_limited_wait_seconds"])
+
+
 class LiveWebAdapter(ArchiveAdapter):
   name = "live_web"
   limiter_signals = frozenset()
@@ -692,6 +742,7 @@ class LiveWebAdapter(ArchiveAdapter):
     super().__init__(config)
     self._session = _make_session(pool_size=160)
     self._dns: dict[str, tuple[float, str | None]] = {}
+    self._gate = _HostGate(LIVE_WEB_SETTINGS["per_host_concurrency"], LIVE_WEB_SETTINGS["per_host_requests_per_second"])
 
   _DNS_OK_SECONDS = 3600
   _DNS_FAILED_SECONDS = 20
@@ -717,29 +768,33 @@ class LiveWebAdapter(ArchiveAdapter):
     host = urlsplit(url).hostname
     if host:
       self._check_dns(host)
-    try:
-      response = self._session.get(
-        url, headers={"User-Agent": USER_AGENT},
-        timeout=self.timeout_seconds(), allow_redirects=True, stream=True,
-      )
-    except ReqTimeout as exc:
-      raise WitnessError("timeout", str(exc)) from exc
-    except ReqConnectionError as exc:
-      raise WitnessError("connection_error", str(exc)) from exc
-    except RequestException as exc:
-      raise WitnessError("malformed_response", str(exc)) from exc
-    try:
+    with self._gate.slot(host or ""):
       try:
-        body = _read_prefix(response, LIVE_BODY_LIMIT)
-      except Exception as exc:
-        raise WitnessError("malformed_response", f"body read failed: {type(exc).__name__}: {exc}") from exc
-      return LiveResponse(
-        status_code=response.status_code, url=response.url,
-        content_type=response.headers.get("Content-Type", ""),
-        headers=dict(response.headers), body=body,
-      )
-    finally:
-      response.close()
+        response = self._session.get(
+          url, headers={"User-Agent": USER_AGENT},
+          timeout=self.timeout_seconds(), allow_redirects=True, stream=True,
+        )
+      except ReqTimeout as exc:
+        raise WitnessError("timeout", str(exc)) from exc
+      except ReqConnectionError as exc:
+        raise WitnessError("connection_error", str(exc)) from exc
+      except RequestException as exc:
+        raise WitnessError("malformed_response", str(exc)) from exc
+      try:
+        if response.status_code == 429:
+          self._gate.back_off(host or "", _retry_after_seconds(response.headers.get("Retry-After")))
+          raise WitnessError("rate_limited", f"{host} asked to slow down (HTTP 429)")
+        try:
+          body = _read_prefix(response, LIVE_BODY_LIMIT)
+        except Exception as exc:
+          raise WitnessError("malformed_response", f"body read failed: {type(exc).__name__}: {exc}") from exc
+        return LiveResponse(
+          status_code=response.status_code, url=response.url,
+          content_type=response.headers.get("Content-Type", ""),
+          headers=dict(response.headers), body=body,
+        )
+      finally:
+        response.close()
 
   def parse(self, url: str, raw: LiveResponse) -> AdapterResult:
     body = raw.body
@@ -1612,43 +1667,110 @@ class RateLimiter:
 
 # ------------------- Stage 1 -------------------
 
-def _iter_csv_rows(path: Path):
-  with open(path, newline="", encoding="utf-8") as f:
-    for row in csv.DictReader(f):
-      yield {
-        "url": row["url"].strip(),
-        "first_observed_year": row.get("first_observed_year", "") or "",
-        "url_type": (row.get("url_type") or "unknown").strip().lower() or "unknown",
-      }
+URL_LIST_SUFFIXES = (".txt", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".xml", ".cdx", ".cdxj")
+_URL_LIKE = re.compile(r"^(https?://\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:/\S*)?)$", re.I)
+_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+", re.I)
+_URL_COLUMNS = ("url", "uri", "original_url", "original", "link", "href", "address", "website", "domain")
 
 
-def _iter_cdx_gz_rows(path: Path):
+def _looks_like_url(value) -> bool:
+  return isinstance(value, str) and bool(_URL_LIKE.match(value.strip()))
+
+
+def _list_format(path: Path) -> str:
   name = path.name.lower()
-  if "root" in name:
-    url_type = "root"
-  elif "deep" in name:
-    url_type = "deep"
-  else:
-    url_type = "unknown"
-  with gzip.open(path, "rt", encoding="utf-8", errors="replace") as f:
-    for line in f:
-      fields = line.split()
-      if len(fields) < 4:
-        continue
-      timestamp, original_url = fields[2], fields[3]
-      if len(fields) >= 6:
-        status = fields[5]
-        if status not in ("-", "") and status.isdigit() and not (200 <= int(status) < 300):
-          continue
-      yield {"url": original_url, "first_observed_year": timestamp[:4], "url_type": url_type}
+  inner = name[:-3] if name.endswith(".gz") else name
+  return Path(inner).suffix or ".cdx"
+
+
+def _open_list(path: Path):
+  if path.name.lower().endswith(".gz"):
+    return gzip.open(path, "rt", encoding="utf-8", errors="replace", newline="")
+  return open(path, encoding="utf-8", errors="replace", newline="")
+
+
+def _url_type_from_name(path: Path) -> str:
+  name = path.name.lower()
+  return "root" if "root" in name else "deep" if "deep" in name else "unknown"
+
+
+def _row(url: str, year: str = "", url_type: str = "unknown") -> dict:
+  return {"url": url.strip(), "first_observed_year": year or "", "url_type": (url_type or "unknown").strip().lower() or "unknown"}
+
+
+def _iter_table_rows(f, delimiter: str):
+  reader = csv.reader(f, delimiter=delimiter)
+  first = next(reader, None)
+  if first is None:
+    return
+  names = [c.strip().lower() for c in first]
+  column = next((names.index(n) for n in _URL_COLUMNS if n in names), None)
+  if column is None:
+    column = next((k for k, c in enumerate(first) if _looks_like_url(c)), None)
+    if column is not None:
+      reader = iter([first, *reader])
+      names = []
+  if column is None:
+    return
+  year = names.index("first_observed_year") if "first_observed_year" in names else None
+  kind = names.index("url_type") if "url_type" in names else None
+  for cells in reader:
+    if len(cells) > column and _looks_like_url(cells[column]):
+      yield _row(cells[column],
+                 cells[year] if year is not None and len(cells) > year else "",
+                 cells[kind] if kind is not None and len(cells) > kind else "unknown")
+
+
+def _urls_in_json(value):
+  if isinstance(value, str):
+    if _looks_like_url(value):
+      yield value
+  elif isinstance(value, dict):
+    for v in value.values():
+      yield from _urls_in_json(v)
+  elif isinstance(value, list):
+    for v in value:
+      yield from _urls_in_json(v)
+
+
+def _iter_cdx_rows(f, url_type: str):
+  for line in f:
+    fields = line.split()
+    t = next((k for k, v in enumerate(fields[:3]) if len(v) >= 8 and v.isdigit()), None)
+    if t is None or len(fields) < t + 2:
+      continue
+    status = fields[t + 3] if len(fields) > t + 3 else ""
+    if status.isdigit() and not (200 <= int(status) < 300):
+      continue
+    yield _row(fields[t + 1], fields[t][:4], url_type)
 
 
 def _iter_candidate_rows(path: Path):
   path = Path(path)
-  if path.suffix == ".gz":
-    yield from _iter_cdx_gz_rows(path)
-  else:
-    yield from _iter_csv_rows(path)
+  fmt = _list_format(path)
+  with _open_list(path) as f:
+    if fmt in (".csv", ".tsv"):
+      yield from _iter_table_rows(f, "\t" if fmt == ".tsv" else ",")
+    elif fmt == ".json":
+      for url in _urls_in_json(json.load(f)):
+        yield _row(url)
+    elif fmt in (".jsonl", ".ndjson"):
+      for line in f:
+        if line.strip():
+          for url in _urls_in_json(json.loads(line)):
+            yield _row(url)
+    elif fmt == ".xml":
+      text = f.read()
+      locs = re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", text, re.I)
+      for url in locs or _URL_IN_TEXT.findall(text):
+        yield _row(url.replace("&amp;", "&"))
+    elif fmt in (".cdx", ".cdxj"):
+      yield from _iter_cdx_rows(f, _url_type_from_name(path))
+    else:
+      for line in f:
+        token = line.strip().split()[0] if line.strip() and not line.lstrip().startswith("#") else ""
+        if _looks_like_url(token):
+          yield _row(token)
 
 
 def _entry_cohort(year_str: str) -> str:
@@ -1774,14 +1896,19 @@ def _resolve_candidate_paths(paths: list[Path]) -> list[Path]:
   for p in paths:
     p = Path(p)
     if p.is_dir():
-      resolved.extend(sorted(p.glob("*.csv")) + sorted(p.glob("*.gz")))
+      resolved.extend(_url_lists_in(p))
     else:
       resolved.append(p)
   return resolved
 
 
+def _url_lists_in(folder: Path) -> list[Path]:
+  return sorted(p for p in Path(folder).iterdir() if p.is_file() and not p.name.startswith(".")
+                and (p.name.lower().endswith(".gz") or p.suffix.lower() in URL_LIST_SUFFIXES))
+
+
 def _default_candidates() -> list[Path]:
-  return sorted(INPUT_DIR.glob("*.csv")) + sorted(INPUT_DIR.glob("*.gz"))
+  return _url_lists_in(INPUT_DIR) if INPUT_DIR.is_dir() else []
 
 # ------------------- Discover -------------------
 
@@ -2790,6 +2917,21 @@ def _url_shard(uid: str, num_shards: int) -> int:
   return int(uid[:8], 16) % num_shards
 
 
+def _host_shard(uid: str, host: str, host_urls: int, num_shards: int) -> int:
+  pieces = math.ceil(host_urls / CONCURRENCY_SETTINGS["max_urls_per_host_shard"])
+  key = host if pieces <= 1 else f"{host}#{int(uid[:8], 16) % pieces}"
+  return zlib.crc32(key.encode("utf-8")) % num_shards
+
+
+def _sharding_scheme(output_dir: Path) -> str:
+  marker = work_dir(output_dir) / "sharding"
+  if marker.exists():
+    return marker.read_text(encoding="utf-8").strip()
+  scheme = "url" if (work_dir(output_dir) / "checkpoints").exists() else "host"
+  marker.write_text(scheme, encoding="utf-8")
+  return scheme
+
+
 def _hpc_shard_from_env() -> tuple[int, int | None, str] | None:
   if "SLURM_ARRAY_TASK_ID" in os.environ and "SLURM_ARRAY_TASK_COUNT" in os.environ:
     task_id = int(os.environ["SLURM_ARRAY_TASK_ID"])
@@ -2852,6 +2994,23 @@ def _load_done_bits(store: CheckpointStore, url_ids: list[str], witnesses: list[
   return bits
 
 
+def _interleave_hosts(by_host: list[int], host_of: list[str], window: int) -> list[int]:
+  groups: list[list[int]] = []
+  for i in by_host:
+    if groups and host_of[groups[-1][0]] == host_of[i]:
+      groups[-1].append(i)
+    else:
+      groups.append([i])
+  order: list[int] = []
+  for start in range(0, len(groups), window):
+    active, k = groups[start:start + window], 0
+    while active:
+      order.extend(g[k] for g in active)
+      k += 1
+      active = [g for g in active if len(g) > k]
+  return order
+
+
 def _install_sigterm_handler():
 
   def _handler(signum, frame):
@@ -2897,7 +3056,6 @@ def run_witnesses(
     router = Router([runtimes[w].config for w in archive_names], load_router_model(), period=period)
 
   if num_shards > 1:
-    urls = {uid: u for uid, u in urls.items() if _url_shard(uid, num_shards) == shard}
     ckpt_path = work_dir(output_dir) / "checkpoints" / f"shard-{shard:03d}-of-{num_shards:03d}.db"
     raw_tag = f"shard-{shard:03d}"
   else:
@@ -2918,11 +3076,13 @@ def run_witnesses(
   done_bits = _load_done_bits(store, url_ids, witness_names)
 
   host_of = [_host_key(urls[uid]) for uid in url_ids]
-  order = sorted(range(len(url_ids)), key=host_of.__getitem__)
+  by_host = sorted(range(len(url_ids)), key=host_of.__getitem__)
   host_counts: dict[str, int] = {}
   for h in host_of:
     host_counts[h] = host_counts.get(h, 0) + 1
-  del host_of
+  archive_order = _interleave_hosts(by_host, host_of, BATCH_SETTINGS["hosts_in_parallel"])
+  live_order = _interleave_hosts(by_host, host_of, LIVE_WEB_SETTINGS["hosts_interleaved"])
+  del host_of, by_host
   for rt in runtimes.values():
     if getattr(rt.adapter, "batcher", None) is not None:
       rt.adapter.batcher.host_counts = host_counts
@@ -2998,7 +3158,7 @@ def run_witnesses(
 
   def pending_for(w: str):
     bits = done_bits[w]
-    for n, i in enumerate(order):
+    for n, i in enumerate(live_order if w == "live_web" else archive_order):
       uid = url_ids[i]
       if n % _SKIP_SLICE == _SKIP_SLICE - 1:
         yield None
@@ -3883,23 +4043,40 @@ class UIError(Exception):
 def _load_urls(
   output_dir: Path, limit: int | None, shard: int, num_shards: int,
 ) -> tuple[dict[str, str], int]:
+  if not has_rows(output_dir, "urls"):
+    return {}, 0
   glob = str(table_dir(output_dir, "urls") / "*.parquet")
   con = duckdb.connect()
-  try:
-    reader = _batches(con.execute(f"SELECT url_id, original_url FROM read_parquet('{glob}')"), 100_000)
-  except duckdb.IOException:
-    return {}, 0
+
+  def rows():
+    seen = 0
+    for batch in _batches(con.execute(f"SELECT url_id, original_url FROM read_parquet('{glob}')"), 100_000):
+      for uid, original in zip(batch.column("url_id").to_pylist(), batch.column("original_url").to_pylist()):
+        yield uid, original
+        seen += 1
+        if limit and seen >= limit:
+          return
+
+  if num_shards <= 1:
+    urls = dict(rows())
+    return urls, len(urls)
+  by_host = _sharding_scheme(output_dir) == "host"
+  host_urls: dict[str, int] = {}
+  if by_host:
+    for _, original in rows():
+      host = _host_key(original)
+      host_urls[host] = host_urls.get(host, 0) + 1
   urls: dict[str, str] = {}
   total = 0
-  for batch in reader:
-    ids = batch.column("url_id").to_pylist()
-    originals = batch.column("original_url").to_pylist()
-    for uid, original in zip(ids, originals):
-      total += 1
-      if num_shards <= 1 or _url_shard(uid, num_shards) == shard:
-        urls[uid] = original
-      if limit and total >= limit:
-        return urls, total
+  for uid, original in rows():
+    total += 1
+    if by_host:
+      host = _host_key(original)
+      mine = _host_shard(uid, host, host_urls[host], num_shards) == shard
+    else:
+      mine = _url_shard(uid, num_shards) == shard
+    if mine:
+      urls[uid] = original
   return urls, total
 
 
@@ -3921,7 +4098,7 @@ def _prepare_urls(output_dir: Path, input_values, scope_spec: str | None, only_w
       paths = _default_candidates()
       if not paths:
         raise UIError(
-          f"No URLs picked yet, and no input found. Put a URL list (.csv or .gz) "
+          f"No URLs picked yet, and no input found. Put a URL list (.txt, .csv, .tsv, .json, .xml sitemap or CDX, optionally .gz) "
           f"in {INPUT_DIR} -- or point --input at a file/folder, or domain."
         )
       _pick_from_files(output_dir, paths, allowed_url_types=file_scope_types)
@@ -4163,9 +4340,8 @@ def cmd_classify(args) -> None:
   n = classify_all(output_dir, corroboration_threshold=args.corroboration_threshold,
            established_by_archive=established_by_archive, with_changes=with_changes)
   written = write_results(output_dir)
-  if not args.no_summarize:
-    path, _ = summarize_urls(output_dir, out_path=None, established_by_archive=established_by_archive)
-    written.append(path)
+  path, _ = summarize_urls(output_dir, out_path=None, established_by_archive=established_by_archive)
+  written.append(path)
   UI.log("ok", f"Classified {n:,} {_plural(n, 'URL')}"
          f"{'' if with_changes else ' (lifespan only: S1/S2 need a run with --changes)'}")
   UI.tree([f"Results: {Path(output_dir).resolve()} ({', '.join(p.name for p in written)})"])
@@ -4186,11 +4362,9 @@ def cmd_list_archives(args) -> None:
 
 
 def cmd_fetch_archives(args) -> None:
-  if args.source is not None and not args.source.exists():
-    raise UIError(f"--source {args.source} does not exist.")
   UI.line()
   UI.log("info", "Fetching web archive registry from web-archive.txt...")
-  n = import_registry(source=args.source)
+  n = import_registry()
   UI.log("ok", f"Imported {n:,} web-archive.txt {_plural(n, 'descriptor')} into {REGISTRY_DIR}")
 
   notes = scan_backfill_notes()
@@ -4218,8 +4392,6 @@ def build_parser() -> argparse.ArgumentParser:
   sub = parser.add_subparsers(dest="command", metavar="<command>")
 
   p = sub.add_parser("fetch-archives", help="Download the latest archive registry from web-archive.txt.")
-  p.add_argument("--source", type=Path, default=None, metavar="PATH",
-    help="Existing local checkout of web-archive.txt's registry/ dir, instead of cloning.")
   p.set_defaults(func=cmd_fetch_archives)
 
   p = sub.add_parser("list-archives", help="List the archives loaded from the registry.")
@@ -4263,9 +4435,8 @@ def build_parser() -> argparse.ArgumentParser:
   p.set_defaults(func=cmd_run)
 
   p = sub.add_parser("classify", help="Classify every URL's state (S0-S4) from its collected evidence.")
-  p.add_argument("--corroboration-threshold", type=int, default=DEFAULT_CORROBORATION_THRESHOLD, metavar="N",
+  p.add_argument("--corroboration", dest="corroboration_threshold", type=int, default=DEFAULT_CORROBORATION_THRESHOLD, metavar="N",
     help="Independent witnesses required to score a URL S3.")
-  p.add_argument("--no-summarize", action="store_true", help="Skip writing summary.parquet.")
   p.set_defaults(func=cmd_classify)
 
   return parser
