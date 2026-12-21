@@ -1,10 +1,10 @@
-# Pluto ♇
+# Pluto
 
 ## Overview
 
-*Pluto* is a research tool for reconstructing the history of websites as recorded by web archives. It supports research into URL lifespan, link rot, content change and web persistence by querying the live web and the web archives in our [web-archive.txt registry](https://github.com/overbrowsing/web-archive.txt#registry). Findings are corroborated across web archives rather than taken from a single source: *testis unus, testis nullus* (one witness is no witness).
+*Pluto* is a research tool for reconstructing the history of websites as recorded by web archives. It supports research into URI lifespan, link rot, content change and web persistence by querying the live web and the web archives in our [web-archive.txt registry](https://github.com/overbrowsing/web-archive.txt#registry). Findings are corroborated across web archives rather than taken from a single source: *testis unus, testis nullus* (one witness is no witness).
 
-*Pluto* uses a model, based on manifest-informed Memento routing with response verification (Mahoney, forthcoming), to predict which web archives are likely to hold each URL and query only those. The model comes trained and keeps learning from your runs. Built for HPC-scale longitudinal research, it supports checkpointing, job sharding, per-archive rate limiting and Parquet output.
+*Pluto* uses a model, based on manifest-informed Memento routing with response verification, to predict which web archives are likely to hold each URI and query only those. The model comes trained and keeps learning from your runs. Built for HPC-scale longitudinal research, it supports checkpointing, job sharding, per web archive rate limiting and Parquet output.
 
 ## Installation
 
@@ -25,6 +25,8 @@
 
 ## Usage
 
+![Pluto running in a terminal](assets/media/images/cli.gif)
+
    1. Fetch all web archives from the [web-archive.txt registry](https://github.com/overbrowsing/web-archive.txt#registry):
 
       ```bash
@@ -37,17 +39,17 @@
       python pluto.py list-archives
       ```
 
-   2. Run Pluto on a URL list in `input/` (`.txt`, `.csv`, `.tsv`, `.json`, `.xml` sitemap or CDX, optionally gzipped), or on a domain with `--input example.com`:
+   2. Run Pluto on a URI list in `input/` (`.txt`, `.csv`, `.tsv`, `.json`, `.xml` sitemap or CDX, optionally gzipped), or on a domain with `--input example.com`:
 
       ```bash
       python pluto.py run
 
       # Flags
 
-      --input <path|domain>           # a domain, e.g. example.com, or a URL list file/folder; default: input/
+      --input <path|domain>           # a domain, e.g. example.com, or a URI list file/folder; default: input/
       --output <path>                 # output directory; default: output/, e.g. path/to/folder/
       --scope <root|hosts|deep|all>   # what to discover for a domain, or filter for a file/folder; default: all = root+hosts+deep
-      --changes                       # fetch full capture histories to detect content changes by digest; default: first and last capture only
+      --changes                       # fetch full capture histories and hash live web pages to detect content changes by digest; default: first and last capture only
       --witnesses <ids>               # web archives to query (default: routed), e.g. live_web,ia,arq
       --period <yyyy-yyyy>            # skip web archives whose coverage misses this period, e.g. 2016-2020
       --min-witnesses <n>             # witnesses needed to stop early (default: 2; off with --changes unless set explicitly)
@@ -67,10 +69,10 @@
 
       # Flags
 
-      --corroboration <n>   # witnesses that must report a URL inaccessible to score it S3 (default: 2)
+      --corroboration <n>   # witnesses that must report a URI inaccessible to score it S3 (default: 2)
       ```
 
-      Classify writes the results (see below) and assigns every URL one of five states (S0-S4):
+      Classify writes the results (see below) and assigns every URI one of five states (S0-S4):
 
       | State  | Definition                                                                                       |
       |--------|--------------------------------------------------------------------------------------------------|
@@ -89,8 +91,8 @@ output/
 ├── captures.parquet       # one row per archived capture
 ├── events.parquet         # one row per state or content-change event
 ├── observations.parquet   # one row per query without captures: live-web checks, and empty or failed web archive answers
-├── summary.parquet        # one row per URL with its state (the table above)
-├── urls.parquet           # one row per URL in the study
+├── summary.parquet        # one row per URI with its state (the table above)
+├── urls.parquet           # one row per URI in the study
 └── .pluto/                # working files for resuming a run, and pluto.log
 ```
 
