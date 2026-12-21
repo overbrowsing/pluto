@@ -4542,8 +4542,8 @@ def build_parser() -> argparse.ArgumentParser:
          "mix. Default: all.")
   p.add_argument("--witnesses", default=None, metavar="IDS",
     help="Comma-separated witnesses to query, e.g. live_web,ia,arq. Default: the archives routing "
-         "predicts hold each URL. Also limits which archives --scope searches.")
-  p.add_argument("--limit", type=int, default=None, metavar="N", help="Only query the first N URLs.")
+         "predicts hold each URI. Also limits which archives --scope searches.")
+  p.add_argument("--limit", type=int, default=None, metavar="N", help="Only query the first N URIs.")
   p.add_argument("--workers", type=int, default=None, metavar="N",
     help="Worker threads. Default: sized automatically from each witness's rate.")
   p.add_argument("--shard", default=None, metavar="I/N",
