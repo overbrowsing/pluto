@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-
 from __future__ import annotations
 
 import sys
@@ -26,6 +25,7 @@ import requests
 import signal
 import socket
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -36,6 +36,7 @@ from contextlib import contextmanager
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from requests.adapters import HTTPAdapter
 from requests.exceptions import ConnectionError as ReqConnectionError, RequestException, Timeout as ReqTimeout
@@ -183,18 +184,28 @@ class UrlParts:
 _TLD_EXTRACTOR = None
 
 
-def _tld_extract(host: str):
+@lru_cache(maxsize=65536)
+def _tld_suffix(host: str) -> str:
+  """Public suffix of a host. Cached: URI lists repeat hosts heavily and extraction is slow."""
   global _TLD_EXTRACTOR
   if _TLD_EXTRACTOR is None:
     import tldextract
     _TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
-  return _TLD_EXTRACTOR(host)
+  return _TLD_EXTRACTOR(host).suffix
+
+
+def safe_canonicalize(raw_url: str) -> str | None:
+  """canonicalize(), or None for a string urlsplit rejects (e.g. 'http://[bad')."""
+  try:
+    return canonicalize(raw_url)
+  except ValueError:
+    return None
 
 
 def split_url(raw_url: str, canonical: str | None = None) -> UrlParts:
   canonical = canonical or canonicalize(raw_url)
   host = urlsplit(canonical).netloc
-  suffix = _tld_extract(host).suffix
+  suffix = _tld_suffix(host)
   return UrlParts(canonical_url=canonical, domain=host, tld=f".{suffix}" if suffix else "")
 
 
@@ -308,10 +319,18 @@ def append_rows(output_dir: Path, table: str, rows: Iterable[dict]) -> Path | No
   return part_path
 
 
-def _batches(result, size: int):
-  if hasattr(result, "to_arrow_reader"):
-    return result.to_arrow_reader(size)
-  return result.fetch_record_batch(size)
+def _sq(value) -> str:
+  """Escape a path for use inside a single-quoted DuckDB string literal."""
+  return str(value).replace("'", "''")
+
+
+def _batches(con: duckdb.DuckDBPyConnection, sql: str, size: int):
+  """Stream a query as Arrow record batches (a relation avoids the extra copy of execute())."""
+  rel = con.sql(sql)
+  for name in ("to_arrow_reader", "fetch_arrow_reader"):
+    if hasattr(rel, name):
+      return getattr(rel, name)(size)
+  return con.execute(sql).fetch_record_batch(size)
 
 
 def has_rows(output_dir: Path, table: str) -> bool:
@@ -349,8 +368,8 @@ def write_results(output_dir: Path) -> list[Path]:
       continue
     path = Path(output_dir) / f"{table}.parquet"
     tmp = path.with_name(path.name + ".tmp")
-    con.execute(f"COPY (SELECT * FROM read_parquet('{table_dir(output_dir, table) / '*.parquet'}')) "
-                f"TO '{tmp}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+    con.execute(f"COPY (SELECT * FROM read_parquet('{_sq(table_dir(output_dir, table) / '*.parquet')}')) "
+                f"TO '{_sq(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
     os.replace(tmp, path)
     written.append(path)
   return written
@@ -458,7 +477,6 @@ def _manifest_declarations(archive: dict, entry: dict) -> dict:
 
 
 def import_registry(dest: Path = REGISTRY_DIR) -> int:
-  import subprocess
   import tempfile
 
   dest = Path(dest)
@@ -671,7 +689,7 @@ class LiveResponse:
   url: str
   content_type: str
   headers: dict
-  body: bytes
+  body: bytes | None
 
 
 def _read_prefix(response: requests.Response, limit: int) -> bytes:
@@ -685,6 +703,17 @@ def _read_prefix(response: requests.Response, limit: int) -> bytes:
     if size >= limit:
       break
   return b"".join(chunks)[:limit]
+
+
+def _decode_body(response: requests.Response) -> str:
+  """Response text without requests' charset guessing, which is very slow on big CDX pages.
+
+  CDX and timemap answers are UTF-8; only trust an explicit charset header.
+  """
+  declared = response.headers.get("Content-Type", "").lower()
+  if "charset=" in declared:
+    return response.text
+  return response.content.decode("utf-8", errors="replace")
 
 
 class _HostGate:
@@ -741,6 +770,7 @@ class LiveWebAdapter(ArchiveAdapter):
   def __init__(self, config):
     super().__init__(config)
     self._session = _make_session(pool_size=160)
+    self._hash_bodies = config.extra.get("history", "full") == "full"
     self._dns: dict[str, tuple[float, str | None]] = {}
     self._gate = _HostGate(LIVE_WEB_SETTINGS["per_host_concurrency"], LIVE_WEB_SETTINGS["per_host_requests_per_second"])
 
@@ -784,10 +814,12 @@ class LiveWebAdapter(ArchiveAdapter):
         if response.status_code == 429:
           self._gate.back_off(host or "", _retry_after_seconds(response.headers.get("Retry-After")))
           raise WitnessError("rate_limited", f"{host} asked to slow down (HTTP 429)")
-        try:
-          body = _read_prefix(response, LIVE_BODY_LIMIT)
-        except Exception as exc:
-          raise WitnessError("malformed_response", f"body read failed: {type(exc).__name__}: {exc}") from exc
+        body = None
+        if self._hash_bodies:
+          try:
+            body = _read_prefix(response, LIVE_BODY_LIMIT)
+          except Exception as exc:
+            raise WitnessError("malformed_response", f"body read failed: {type(exc).__name__}: {exc}") from exc
         return LiveResponse(
           status_code=response.status_code, url=response.url,
           content_type=response.headers.get("Content-Type", ""),
@@ -800,14 +832,15 @@ class LiveWebAdapter(ArchiveAdapter):
     body = raw.body
     status = _classify_status(raw.status_code)
     error_class = {"access_restricted": "client_error", "server_error": "server_error"}.get(status, "")
+    digest = content_digest(body) if body is not None else ""
     return AdapterResult(observations=[{
       "url_id": None, "observer": self.name,
       "observation_time": None, "query_time": None,
       "status": status, "http_status": raw.status_code, "error_class": error_class,
       "redirect_target": raw.url if raw.url != url else "",
       "mime_type": raw.content_type.split(";")[0],
-      "content_length": len(body),
-      "content_digest": content_digest(body), "response_digest": content_digest(body),
+      "content_length": len(body) if body is not None else 0,
+      "content_digest": digest, "response_digest": digest,
       "confidence": 1.0,
     }])
 
@@ -858,10 +891,15 @@ def _safe_int(value) -> int | None:
     return None
 
 
+_NON_DIGIT = re.compile(r"\D")
+
+
 def _parse_timestamp(ts: str) -> datetime | None:
-  ts = re.sub(r"\D", "", ts)[:14].ljust(14, "0")
+  digits = ts if type(ts) is str and ts.isascii() and ts.isdigit() else _NON_DIGIT.sub("", ts)
+  digits = digits[:14].ljust(14, "0")
   try:
-    return datetime.strptime(ts, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    return datetime(int(digits[:4]), int(digits[4:6]), int(digits[6:8]),
+                    int(digits[8:10]), int(digits[10:12]), int(digits[12:14]), tzinfo=timezone.utc)
   except ValueError:
     return None
 
@@ -1009,7 +1047,7 @@ class WebArchiveAdapter(ArchiveAdapter):
       raise WitnessError("server_error", f"{self.entry.id} HTTP {resp.status_code}")
     if resp.status_code >= 400:
       raise WitnessError("client_error", f"{self.entry.id} HTTP {resp.status_code}")
-    return resp.text
+    return _decode_body(resp)
 
   def parse(self, url: str, raw: list[tuple]) -> AdapterResult:
     all_captures: list[dict] = []
@@ -1017,13 +1055,16 @@ class WebArchiveAdapter(ArchiveAdapter):
     for item in raw:
       kind, text = item[0], item[1]
       collection = item[2] if len(item) > 2 else None
-      if not text.strip() or (kind == "cdx" and self._cdx_is_empty(text)):
+      if not text.strip():
+        continue
+      data = self._load_json(text) if kind == "cdx" else None
+      if kind == "cdx" and self._data_is_empty(data):
         continue
       any_text = True
       if kind == "captures":
         all_captures.extend(_captures_from_json(text))
         continue
-      parsed = self._parse_cdx(text) if kind == "cdx" else self._parse_timemap(text)
+      parsed = self._parse_cdx(text, data) if kind == "cdx" else self._parse_timemap(text)
       for cap in parsed:
         cap["collection"] = collection or ""
       if not parsed and (text.lstrip()[:1] == "<" or kind == "cdx"):
@@ -1053,17 +1094,26 @@ class WebArchiveAdapter(ArchiveAdapter):
     return AdapterResult(captures=all_captures)
 
   @staticmethod
-  def _cdx_is_empty(text: str) -> bool:
+  def _load_json(text: str):
+    """Parsed JSON, or None when text is not JSON (so each answer is parsed once, not per check)."""
     try:
-      data = json.loads(text)
+      return json.loads(text)
     except json.JSONDecodeError:
-      return False
+      return None
+
+  @staticmethod
+  def _data_is_empty(data) -> bool:
     return isinstance(data, list) and not any(row for row in data[1:])
 
-  def _parse_cdx(self, text: str) -> list[dict]:
+  @classmethod
+  def _cdx_is_empty(cls, text: str) -> bool:
+    return cls._data_is_empty(cls._load_json(text))
+
+  def _parse_cdx(self, text: str, data=None) -> list[dict]:
     text = text.strip()
     try:
-      data = json.loads(text)
+      if data is None:
+        data = json.loads(text)
       if isinstance(data, list) and not data:
         return []
       if isinstance(data, list) and data and isinstance(data[0], list):
@@ -1358,7 +1408,7 @@ class HostBatcher:
     return text
 
   def _parse(self, text: str) -> list[dict]:
-    if not text.strip() or self.adapter._cdx_is_empty(text):
+    if not text.strip():
       return []
     return self.adapter._parse_cdx(text)
 
@@ -1376,7 +1426,7 @@ class HostBatcher:
     return self._fetch_whole(base)
 
   def _fetch_numbered(self, base: str) -> list[dict] | None:
-    pages = int(self._get(base + "&showNumPages=true").strip() or 0)
+    pages = _safe_int(self._get(base + "&showNumPages=true").strip()) or 0
     if pages * self.settings["rows_per_numbered_page"] > self.settings["max_host_rows"] * 4:
       return None
     captures: list[dict] = []
@@ -1413,13 +1463,10 @@ class HostBatcher:
 
   def _split_resume(self, text: str) -> tuple[list[dict], str | None]:
     text = text.strip()
-    try:
-      data = json.loads(text) if text else None
-    except json.JSONDecodeError:
-      data = None
+    data = self.adapter._load_json(text) if text else None
     if isinstance(data, list) and data and isinstance(data[0], list):
       has_key = len(data) > 1 and len(data[-1]) == 1 and data[-1] != data[0]
-      return self._parse(text), data[-1][0] if has_key else None
+      return self.adapter._parse_cdx(text, data), data[-1][0] if has_key else None
     parts = text.split("\n\n")
     key = parts[1].strip() if len(parts) > 1 else ""
     return self._parse(parts[0]), key or None
@@ -1768,9 +1815,9 @@ def _iter_candidate_rows(path: Path):
       yield from _iter_cdx_rows(f, _url_type_from_name(path))
     else:
       for line in f:
-        token = line.strip().split()[0] if line.strip() and not line.lstrip().startswith("#") else ""
-        if _looks_like_url(token):
-          yield _row(token)
+        fields = line.split()
+        if fields and not fields[0].startswith("#") and _looks_like_url(fields[0]):
+          yield _row(fields[0])
 
 
 def _entry_cohort(year_str: str) -> str:
@@ -1795,7 +1842,7 @@ def _existing_url_ids(output_dir: Path) -> set[str]:
   con = duckdb.connect()
   glob = str(table_dir(output_dir, "urls") / "*.parquet")
   ids: set[str] = set()
-  reader = _batches(con.execute(f"SELECT url_id FROM read_parquet('{glob}')"), 100_000)
+  reader = _batches(con, f"SELECT url_id FROM read_parquet('{_sq(glob)}')", 100_000)
   for batch in reader:
     ids.update(batch.column("url_id").to_pylist())
   return ids
@@ -1810,7 +1857,10 @@ def write_urls_table(
     already = _existing_url_ids(output_dir)
   rows, skipped = [], 0
   for row in urls:
-    canonical = canonicalize(row["url"])
+    canonical = safe_canonicalize(row["url"])
+    if canonical is None:
+      skipped += 1
+      continue
     uid = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
     if uid in already:
       skipped += 1
@@ -1955,9 +2005,9 @@ def _discover_has_coverage(domain: str, cdx_base_url: str, session: requests.Ses
       response = session.get(cdx_base_url, params=params,
                   headers={"User-Agent": USER_AGENT}, timeout=60)
       response.raise_for_status()
-      text = response.text.strip()
+      text = _decode_body(response).strip()
       if text[:1] == "<":
-        raise RequestException("response looked like an HTML/error page, not CDX data")
+        raise RequestException("response looked like an HTML/error web page, not CDX data")
       return bool(text)
     except RequestException as error:
       logger.info("discover: coverage check %s attempt %d/3 failed: %s", cdx_base_url, attempt, error)
@@ -1992,9 +2042,9 @@ def _fetch_domain_captures(domain: str, cdx_base_url: str, session: requests.Ses
         response = session.get(cdx_base_url, params=params,
                     headers={"User-Agent": USER_AGENT}, timeout=180)
         response.raise_for_status()
-        candidate = response.text.rstrip("\n")
+        candidate = _decode_body(response).rstrip("\n")
         if candidate.lstrip()[:1] == "<":
-          raise RequestException("response looked like an HTML/error page, not CDX data")
+          raise RequestException("response looked like an HTML/error web page, not CDX data")
         text = candidate
         break
       except RequestException as error:
@@ -2046,8 +2096,10 @@ def _row_scope_type(row: dict) -> str:
   url_type = row.get("url_type")
   if url_type in ("root", "deep"):
     return url_type
-  path = urlsplit(canonicalize(row["url"])).path
-  return "root" if path == "/" else "deep"
+  canonical = safe_canonicalize(row["url"])
+  if canonical is None:
+    return "deep"
+  return "root" if urlsplit(canonical).path == "/" else "deep"
 
 
 def _scope_allowed_url_types(scope: frozenset[str]) -> frozenset[str]:
@@ -2085,10 +2137,10 @@ def discover_candidates(
   if not entries:
     if timemap_only:
       raise UIError(
-        f"Can't discover URLs for {domain} with {', '.join(timemap_only)} alone: "
+        f"Can't discover URIs for {domain} with {', '.join(timemap_only)} alone: "
         f"{_plural(len(timemap_only), 'it only offers', 'they only offer')} a Memento timemap, which answers "
-        "for one exact URL at a time and can't list a domain. Add an archive whose CDX can list a "
-        "domain (e.g. --witnesses ia," + ",".join(timemap_only) + "), or pass a URL list with --input.")
+        "for one exact URI at a time and can't list a domain. Add an archive whose CDX can list a "
+        "domain (e.g. --witnesses ia," + ",".join(timemap_only) + "), or pass a URI list with --input.")
     raise UIError("No archives with an online CDX endpoint found in the registry "
             "(run `python pluto.py fetch-archives` first, or check --archives).")
 
@@ -2098,7 +2150,7 @@ def discover_candidates(
   earliest_url_from_listing = [False]
   session = requests.Session()
 
-  UI.log("info", f"Searching {len(entries)} {_plural(len(entries), 'archive')} for {domain} ({'/'.join(sorted(scope))})...")
+  UI.log("info", f"Searching {len(entries)} {_plural(len(entries), 'web archive')} for {domain} ({'/'.join(sorted(scope))})...")
   for i, entry in enumerate(entries):
     last = i == len(entries) - 1
     bases = _discover_cdx_bases(entry)
@@ -2140,16 +2192,16 @@ def discover_candidates(
       earliest_url_from_listing[0] = True
     if count and not deep_seen:
       exact_only.append(entry["id"])
-      flag += " (root pages only: this CDX seems to match exact URLs only, so it can't list deep pages)"
+      flag += " (root pages only: this CDX seems to match exact URIs only, so it can't list deep pages)"
     UI.leaf(f"{entry['id']}: {count:,} {_plural(count, 'capture')}{flag}", last=last)
   if timemap_only:
-    UI.leaf(f"{', '.join(timemap_only)}: not searched (timemap only; checked per URL in the next stage)", last=True)
+    UI.leaf(f"{', '.join(timemap_only)}: not searched (timemap only; checked per URI in the next stage)", last=True)
 
   if "deep" in scope and exact_only and not earliest_url_from_listing[0]:
     UI.log("issue",
-      f"Deep pages can't be discovered from {', '.join(exact_only)} on {_plural(len(exact_only), 'its', 'their')} own: "
+      f"Deep pages cannot be discovered from {', '.join(exact_only)} on {_plural(len(exact_only), 'its', 'their')} own: "
       "exact-match CDX only. Pair with an archive that can list a domain (e.g. --witnesses ia,"
-      + ",".join(exact_only) + "); the URLs it finds are then checked against "
+      + ",".join(exact_only) + "); the URIs it finds are then checked against "
       + ", ".join(exact_only) + " one by one.")
 
   rows = []
@@ -2167,7 +2219,7 @@ def discover_candidates(
          for url, ts in earliest_url.items() if url not in existing_urls]
   return rows
 
-# ------------------- Manifest-informed Memento Routing -------------------
+# ------------------- Manifest-informed Memento routing -------------------
 
 ROUTING_SETTINGS = {
   "hash_bits": 16,
@@ -2218,9 +2270,9 @@ def _fnv(text: str) -> int:
   return h
 
 
+@lru_cache(maxsize=65536)
 def _suffix_and_registrable(host: str) -> tuple[str, str]:
-  ext = _tld_extract(host)
-  suffix = ext.suffix or host.rsplit(".", 1)[-1]
+  suffix = _tld_suffix(host) or host.rsplit(".", 1)[-1]
   labels, n = host.split("."), len(suffix.split("."))
   return suffix, ".".join(labels[-(n + 1):]) if len(labels) > n else host
 
@@ -2493,19 +2545,19 @@ def keep_learned_labels(output_dir: Path) -> int:
   query = f"""
     SELECT u.original_url AS url, l.archive, l.holds, l.weight, l.first_pass_empty, l.recovered,
            l.collections_held, l.label_time
-    FROM read_parquet('{labels}') l JOIN read_parquet('{urls}') u USING (url_id)
+    FROM read_parquet('{_sq(labels)}') l JOIN read_parquet('{_sq(urls)}') u USING (url_id)
     WHERE l.verified"""
   kept = LEARNED_DIR / "labels"
   if any(kept.glob("*.parquet")):
     query = f"""SELECT * FROM ({query}) n
-      ANTI JOIN read_parquet('{kept / "*.parquet"}') o USING (url, archive, label_time)"""
+      ANTI JOIN read_parquet('{_sq(kept / "*.parquet")}') o USING (url, archive, label_time)"""
   con = duckdb.connect()
   new = con.execute(f"SELECT count(*) FROM ({query})").fetchone()[0]
   if new:
     kept.mkdir(parents=True, exist_ok=True)
     part = kept / f"part-{uuid.uuid4().hex}.parquet"
     tmp = part.with_name(part.name + ".tmp")
-    con.execute(f"COPY ({query}) TO '{tmp}' (FORMAT PARQUET)")
+    con.execute(f"COPY ({query}) TO '{_sq(tmp)}' (FORMAT PARQUET)")
     os.replace(tmp, part)
   return new
 
@@ -2514,10 +2566,10 @@ def _read_training_labels(limit: int, learned: bool = True) -> list[tuple]:
   sources = []
   shipped = MODEL_DIR / "labels.parquet"
   if shipped.exists():
-    sources.append(f"SELECT {_LABEL_COLUMNS}, TIMESTAMP '1970-01-01' AS label_time FROM read_parquet('{shipped}')")
+    sources.append(f"SELECT {_LABEL_COLUMNS}, TIMESTAMP '1970-01-01' AS label_time FROM read_parquet('{_sq(shipped)}')")
   kept = LEARNED_DIR / "labels"
   if learned and any(kept.glob("*.parquet")):
-    sources.append(f"SELECT {_LABEL_COLUMNS}, label_time FROM read_parquet('{kept / '*.parquet'}')")
+    sources.append(f"SELECT {_LABEL_COLUMNS}, label_time FROM read_parquet('{_sq(kept / '*.parquet')}')")
   if not sources:
     return []
   con = duckdb.connect()
@@ -2538,6 +2590,8 @@ def train_router(registry_dir: Path = REGISTRY_DIR, settings: dict = ROUTING_SET
     wc.name: wc.extra["registry_entry"].get("manifest") for wc in archive_witnesses(registry_dir)
   }
   rows = [r for r in rows if r[1] in manifests_by_name]
+  if not rows:
+    return None
   archives = sorted(manifests_by_name)
   index = {name: i for i, name in enumerate(archives)}
   manifests = [manifests_by_name[name] for name in archives]
@@ -2548,9 +2602,9 @@ def train_router(registry_dir: Path = REGISTRY_DIR, settings: dict = ROUTING_SET
   w = np.minimum(np.array([float(r[3] or 1.0) for r in rows]), settings["max_label_weight"])
   ts = _TrainingSet(urls, arch, y, w, manifests)
 
-  groups = sorted({_suffix_and_registrable(_hostname(u))[1] for u in urls}, key=_fnv)
-  fold_of = {g: i % settings["cv_folds"] for i, g in enumerate(groups)}
-  folds = np.array([fold_of[_suffix_and_registrable(_hostname(u))[1]] for u in urls])
+  url_groups = [_suffix_and_registrable(_hostname(u))[1] for u in urls]
+  fold_of = {g: i % settings["cv_folds"] for i, g in enumerate(sorted(set(url_groups), key=_fnv))}
+  folds = np.array([fold_of[g] for g in url_groups])
   held = np.full(ts.n, np.nan)
   for k in range(settings["cv_folds"]):
     test, train = np.flatnonzero(folds == k), np.flatnonzero(folds != k)
@@ -2697,9 +2751,15 @@ class Router:
 
   def route_bits(self, urls: list[str]) -> dict[str, bytearray]:
     bits = {name: bytearray((len(urls) + 7) // 8) for name in self.names}
-    for i, url in enumerate(urls):
-      for col in np.flatnonzero(self.route(url)):
-        _set_bit(bits[self.names[col]], i)
+    if not self.names:
+      return bits
+    step = 8192
+    for start in range(0, len(urls), step):
+      block = np.array([self.route(url) for url in urls[start:start + step]], dtype=bool)
+      packed = np.packbits(block, axis=0, bitorder="little")
+      first = start >> 3
+      for col, name in enumerate(self.names):
+        bits[name][first:first + len(packed)] = packed[:, col].tobytes()
     return bits
 
 
@@ -2752,7 +2812,7 @@ class _RawSegment:
 def _raw_for_storage(raw: Any) -> Any:
   if isinstance(raw, LiveResponse):
     return {"status_code": raw.status_code, "url": raw.url, "headers": raw.headers,
-        "body_bytes": len(raw.body)}
+        "body_bytes": len(raw.body) if raw.body is not None else 0}
   return raw
 
 
@@ -2925,10 +2985,16 @@ def _host_shard(uid: str, host: str, host_urls: int, num_shards: int) -> int:
 
 def _sharding_scheme(output_dir: Path) -> str:
   marker = work_dir(output_dir) / "sharding"
-  if marker.exists():
-    return marker.read_text(encoding="utf-8").strip()
+  try:
+    scheme = marker.read_text(encoding="utf-8").strip()
+  except OSError:
+    scheme = ""
+  if scheme:
+    return scheme
   scheme = "url" if (work_dir(output_dir) / "checkpoints").exists() else "host"
-  marker.write_text(scheme, encoding="utf-8")
+  tmp = marker.with_name(f"sharding.{os.getpid()}.tmp")
+  tmp.write_text(scheme, encoding="utf-8")
+  os.replace(tmp, marker)
   return scheme
 
 
@@ -2971,6 +3037,8 @@ def _witness_concurrency_cap(min_interval: float, timeout_seconds: float = 20.0)
 
 
 _SKIP_SLICE = 50_000
+
+_SAFETY_TICK_SECONDS = 5.0
 
 
 def _set_bit(bits: bytearray, i: int) -> None:
@@ -3098,7 +3166,7 @@ def run_witnesses(
 
   route_bits: dict[str, bytearray] = {}
   if router is not None and routing and router.trained:
-    logger.info("routing %d URLs with a model trained on %d labels", len(url_ids), router.model.n_labels)
+    logger.info("routing %d URIs with a model trained on %d labels", len(url_ids), router.model.n_labels)
     route_bits = router.route_bits([urls[uid] for uid in url_ids])
   elif router is not None and routing:
     logger.info("routing: no trained model yet, so every archive is queried")
@@ -3270,6 +3338,8 @@ def run_witnesses(
       probing[w] = True
     fut.add_done_callback(done_q.put)
 
+  resume_soon: set[str] = set()
+
   def fill(w: str) -> None:
     if w in abandoned:
       return
@@ -3281,7 +3351,7 @@ def run_witnesses(
       abandoned.add(w)
       logger.warning(
         "%s: still unreachable after %d failed health checks and every other archive has "
-        "finished; its remaining URLs are left for the next run.", w, breaker.failed_health_checks,
+        "finished; its remaining URIs are left for the next run.", w, breaker.failed_health_checks,
       )
       return
     while inflight[w] < caps[w]:
@@ -3290,10 +3360,34 @@ def run_witnesses(
         return
       uid = next_uid(w)
       if not uid:
+        if uid == "":
+          resume_soon.add(w)
         return
       submit(w, uid, probe)
       if probe:
         return
+
+  def idle_seconds(now: float) -> float:
+    """How long the loop may sleep: until the next thing that can't announce itself.
+
+    Completions wake the loop through done_q. Only timers need a deadline: retries coming
+    due, breaker cooldowns, the give-up grace period, and the progress/flush/stats beats.
+    """
+    deadline = min(last_progress_at + progress_interval, last_stats_at + stats_interval,
+                   last_flush_at + flush_interval, last_tick + _SAFETY_TICK_SECONDS)
+    if only_unreachable_since is not None:
+      deadline = min(deadline, only_unreachable_since + unreachable_grace)
+    for w in witness_names:
+      if w in abandoned or probing[w]:
+        continue
+      heap, breaker = retry_heaps[w], runtimes[w].breaker
+      if breaker.is_open:
+        if heap or not exhausted[w]:
+          ready = now + breaker.seconds_until_health_check
+          deadline = min(deadline, max(ready, heap[0][0]) if heap and exhausted[w] else ready)
+      elif heap and inflight[w] < caps[w]:
+        deadline = min(deadline, heap[0][0])
+    return max(0.0, deadline - now)
 
   def work_remaining() -> bool:
     return any(
@@ -3397,23 +3491,25 @@ def run_witnesses(
     last_tick = time.monotonic()
     while True:
       batch = []
+      timer_fired = False
       try:
-        batch.append(done_q.get(timeout=1.0))
+        batch.append(done_q.get(timeout=0.0 if resume_soon else idle_seconds(time.monotonic())))
       except queue.Empty:
-        pass
+        timer_fired = True
       while True:
         try:
           batch.append(done_q.get_nowait())
         except queue.Empty:
           break
-      touched = {handle(fut) for fut in batch}
+      touched = {handle(fut) for fut in batch} | resume_soon
+      resume_soon.clear()
       now = time.monotonic()
       if only_unreachable_left():
         if only_unreachable_since is None:
           only_unreachable_since = now
       else:
         only_unreachable_since = None
-      if now - last_tick >= 1.0:
+      if timer_fired and not touched or now - last_tick >= _SAFETY_TICK_SECONDS:
         touched = set(witness_names)
         last_tick = now
       for w in touched:
@@ -3457,7 +3553,7 @@ def run_witnesses(
     batcher = getattr(rt.adapter, "batcher", None)
     if batcher is not None and batcher.stats["answered"]:
       st = batcher.stats
-      logger.info("%s: %d hosts fetched in %d requests answered %d URLs (%d URLs per-URL, %d hosts too big)",
+      logger.info("%s: %d hosts fetched in %d requests answered %d URIs (%d URIs per-URI, %d hosts too big)",
                   w, st["host_queries"], st["pages"], st["answered"], st["per_url"], st["hosts_too_big"])
   UI.progress(summary, completed + summary["skipped_early_stop"] + summary["skipped_routed"],
               total_tasks, start_time, tty, final=True)
@@ -3470,7 +3566,7 @@ def run_witnesses(
   if unreliable:
     logger.warning("latest-capture dates look unreliable for: %s", ", ".join(unreliable))
     UI.log("issue", f"{', '.join(unreliable)}: the latest-capture query always returned the earliest "
-                    f"capture, so this archive probably ignores sort=reverse and its latest dates can't be trusted "
+                    f"capture, so this archive probably ignores sort=reverse and its latest dates cannot be trusted "
                     f"(use --changes to fetch full histories instead)")
   return summary
 
@@ -3683,9 +3779,9 @@ _EVENT_CHUNK_ROWS = 500_000
 
 
 def _stream_by_url(cur: duckdb.DuckDBPyConnection, glob: str, columns: tuple[str, ...], order: str):
-  query = f"SELECT {', '.join(columns)} FROM read_parquet('{glob}') ORDER BY {order}"
+  query = f"SELECT {', '.join(columns)} FROM read_parquet('{_sq(glob)}') ORDER BY {order}"
   try:
-    reader = _batches(cur.execute(query), _STREAM_BATCH_ROWS)
+    reader = _batches(cur, query, _STREAM_BATCH_ROWS)
   except duckdb.IOException:
     return
   current: str | None = None
@@ -3778,7 +3874,7 @@ def classify_all(
   tmp_dir = work_dir(output_dir) / "duckdb_tmp"
   tmp_dir.mkdir(parents=True, exist_ok=True)
   con = duckdb.connect()
-  con.execute(f"SET temp_directory='{tmp_dir}'")
+  con.execute(f"SET temp_directory='{_sq(tmp_dir)}'")
   con.execute("SET preserve_insertion_order=false")
 
   obs_stream = _stream_by_url(
@@ -3911,7 +4007,7 @@ def _duckdb_type(field_: pa.Field) -> str:
 def _table_source(output_dir: Path, table: str) -> str:
   if has_rows(output_dir, table):
     glob = str(table_dir(output_dir, table) / "*.parquet")
-    return f"read_parquet('{glob}')"
+    return f"read_parquet('{_sq(glob)}')"
   cols = ", ".join(f"NULL::{_duckdb_type(f)} AS {f.name}" for f in TABLES[table])
   return f"(SELECT {cols} WHERE FALSE)"
 
@@ -3919,7 +4015,7 @@ def _table_source(output_dir: Path, table: str) -> str:
 def _established_values(established_by_archive: dict[str, int] | None) -> str:
   if not established_by_archive:
     return "SELECT NULL, NULL WHERE FALSE"
-  rows = ", ".join(f"('{archive}', {year})" for archive, year in established_by_archive.items())
+  rows = ", ".join(f"('{_sq(archive)}', {int(year)})" for archive, year in established_by_archive.items())
   return f"VALUES {rows}"
 
 
@@ -3940,8 +4036,8 @@ def summarize_urls(
     events=_table_source(output_dir, "events"),
   )
   con = duckdb.connect()
-  con.execute(f"COPY ({query}) TO '{out_path}' (FORMAT PARQUET)")
-  n = con.execute(f"SELECT count(*) FROM read_parquet('{out_path}')").fetchone()[0]
+  con.execute(f"COPY ({query}) TO '{_sq(out_path)}' (FORMAT PARQUET)")
+  n = con.execute(f"SELECT count(*) FROM read_parquet('{_sq(out_path)}')").fetchone()[0]
   return out_path, n
 
 # ------------------- CLI -------------------
@@ -3959,39 +4055,58 @@ class UI:
   }
 
   COLORS = {
-    "cyan":   "\033[36m",
-    "green":  "\033[32m",
-    "red":    "\033[31m",
-    "yellow": "\033[33m",
-    "reset":  "\033[0m",
+    "info":  None,
+    "ok":    (140, 224, 0),
+    "error": (219, 47, 47),
+    "issue": (255, 169, 0),
   }
 
+  ANSI = {
+    "info":  "39",
+    "ok":    "32",
+    "error": "31",
+    "issue": "33",
+  }
+
+  ENABLED = not os.environ.get("NO_COLOR") and (sys.stdout.isatty() or bool(os.environ.get("FORCE_COLOR")))
+  TRUECOLOR = os.environ.get("COLORTERM") in ("truecolor", "24bit")
+  NAME = os.path.splitext(os.path.basename(sys.argv[0]))[0].replace("_", " ").upper().replace("CRT SH", "CRT.SH")
+  RULE = "─" * 32
+  _banner = False
+
   @classmethod
-  def paint(cls, text, colour):
-    return f"{cls.COLORS[colour]}{text}{cls.COLORS['reset']}"
+  def paint(cls, text, kind):
+    if not cls.ENABLED:
+      return text
+    code = "38;2;{};{};{}".format(*cls.COLORS[kind]) if cls.TRUECOLOR and cls.COLORS[kind] else cls.ANSI[kind]
+    return f"\033[{code}m{text}\033[0m"
+
+  @classmethod
+  def dim(cls, text):
+    return f"\033[2m{text}\033[0m" if cls.ENABLED else text
+
+  @classmethod
+  def banner(cls):
+    if cls._banner:
+      return
+    cls._banner = True
+    print(cls.NAME)
+    print(cls.dim(cls.RULE))
 
   @classmethod
   def log(cls, kind, message):
-    mapping = {
-      "info":  ("info", "cyan"),
-      "ok":    ("ok", "green"),
-      "error": ("error", "red"),
-      "issue": ("issue", "yellow"),
-    }
+    cls.banner()
+    mark = cls.paint("▪", kind) if cls.ENABLED else cls.SYMBOLS[kind]
+    print(f"{mark} {message}")
 
-    sym, col = mapping[kind]
-    print(f"{cls.paint(cls.SYMBOLS[sym], col)} {message}")
-
-  @staticmethod
-  def tree(lines, indent=" "):
+  @classmethod
+  def tree(cls, lines, indent=""):
     for i, line in enumerate(lines):
-      connector = "└─" if i == len(lines) - 1 else "├─"
-      print(f"{indent}{connector} {line}")
+      cls.leaf(line, last=i == len(lines) - 1, indent=indent)
 
-  @staticmethod
-  def leaf(text, last=False, indent=" "):
-    connector = "└─" if last else "├─"
-    print(f"{indent}{connector} {text}")
+  @classmethod
+  def leaf(cls, text, last=False, indent=""):
+    print(f"{indent}{cls.dim('└─' if last else '├─')} {text}")
 
   @staticmethod
   def line():
@@ -4014,11 +4129,12 @@ class UI:
     if not final and eta and not waiting:
       rates_line += f" · Eta: {eta:,.0f}s"
 
-    block = [f" ├─ {progress_line}", f" ├─ {counts_line}"]
+    branch, last = cls.dim("├─"), cls.dim("└─")
+    block = [f"{branch} {progress_line}", f"{branch} {counts_line}"]
     if waiting and not final:
       shown = ", ".join(waiting[:3]) + (f" and {len(waiting) - 3} more" if len(waiting) > 3 else "")
-      block.append(f" ├─ Waiting on: {shown}")
-    block.append(f" └─ {rates_line}")
+      block.append(f"{branch} Waiting on: {shown}")
+    block.append(f"{last} {rates_line}")
 
     if tty:
       if cls._progress_lines:
@@ -4050,7 +4166,7 @@ def _load_urls(
 
   def rows():
     seen = 0
-    for batch in _batches(con.execute(f"SELECT url_id, original_url FROM read_parquet('{glob}')"), 100_000):
+    for batch in _batches(con, f"SELECT url_id, original_url FROM read_parquet('{_sq(glob)}')", 100_000):
       for uid, original in zip(batch.column("url_id").to_pylist(), batch.column("original_url").to_pylist()):
         yield uid, original
         seen += 1
@@ -4098,7 +4214,7 @@ def _prepare_urls(output_dir: Path, input_values, scope_spec: str | None, only_w
       paths = _default_candidates()
       if not paths:
         raise UIError(
-          f"No URLs picked yet, and no input found. Put a URL list (.txt, .csv, .tsv, .json, .xml sitemap or CDX, optionally .gz) "
+          f"No URIs picked yet, and no input found. Put a URI list (.txt, .csv, .tsv, .json, .xml sitemap or CDX, optionally .gz) "
           f"in {INPUT_DIR} -- or point --input at a file/folder, or domain."
         )
       _pick_from_files(output_dir, paths, allowed_url_types=file_scope_types)
@@ -4110,15 +4226,15 @@ def _prepare_urls(output_dir: Path, input_values, scope_spec: str | None, only_w
         if not rows:
           raise UIError(f"No captures found for {d} across the queried archives.")
         _, added, skipped = write_urls_table(output_dir, rows)
-        UI.log("ok", f"{added:,} {_plural(added, 'URL')} picked from {d}"
+        UI.log("ok", f"{added:,} {_plural(added, 'URI')} picked from {d}"
                f"{f' ({skipped:,} already tracked)' if skipped else ''}")
 
 
 def _pick_from_files(output_dir: Path, paths: list[Path], allowed_url_types: frozenset[str] | None = None) -> None:
   names = ", ".join(Path(p).name for p in paths[:3]) + (f" and {len(paths) - 3} more" if len(paths) > 3 else "")
-  UI.log("info", f"Picking URLs from {names}...")
+  UI.log("info", f"Picking URIs from {names}...")
   _, added, skipped = sample_from_files(output_dir, paths, show_progress=False, allowed_url_types=allowed_url_types)
-  UI.log("ok", f"{added:,} {_plural(added, 'URL')} picked"
+  UI.log("ok", f"{added:,} {_plural(added, 'URI')} picked"
          f"{f' ({skipped:,} duplicates skipped)' if skipped else ''}")
 
 
@@ -4146,7 +4262,7 @@ def _ensure_urls(output_dir: Path, input_values, scope_spec: str | None, only_wi
       fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
       if not waited:
-        UI.log("info", "Another job is picking the URLs; waiting for it to finish...")
+        UI.log("info", "Another job is picking the URIs; waiting for it to finish...")
         waited = True
       if time.time() - _urls_last_activity(output_dir, lock) > _URLS_LOCK_STALE_SECONDS:
         try:
@@ -4162,7 +4278,7 @@ def _ensure_urls(output_dir: Path, input_values, scope_spec: str | None, only_wi
         _prepare_urls(output_dir, input_values, scope_spec, only_witnesses)
         built = built or was_empty
         if not has_rows(output_dir, "urls"):
-          raise UIError("No URLs found. Point --input at a file/folder, or domain.")
+          raise UIError("No URIs found. Point --input at a file/folder, or domain.")
         ready.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
     finally:
       try:
@@ -4229,7 +4345,8 @@ def _parse_shard(spec: str | None) -> tuple[int, int]:
 def _witness_names(spec: str | None) -> list[str] | None:
   if not spec:
     return None
-  return [n if n == "live_web" or n.startswith("archive:") else f"archive:{n}" for n in spec.split(",")]
+  names = (n.strip() for n in spec.split(","))
+  return [n if n == "live_web" or n.startswith("archive:") else f"archive:{n}" for n in names if n]
 
 
 def cmd_run(args) -> None:
@@ -4244,11 +4361,18 @@ def cmd_run(args) -> None:
 
   urls, total_urls = _load_urls(output_dir, args.limit, shard, num_shards)
   if total_urls == 0:
-    raise UIError("No URLs found. Point --input at a file/folder, or domain.")
+    raise UIError("No URIs found. Point --input at a file/folder, or domain.")
 
+  if args.workers is not None and args.workers < 1:
+    raise UIError(f"--workers must be at least 1 -- got {args.workers}.")
   only = _witness_names(args.witnesses)
   all_witnesses = [live_witness()] + archive_witnesses()
   if only:
+    known = {w.name for w in all_witnesses}
+    unknown = [n for n in only if n not in known]
+    if unknown:
+      raise UIError(f"--witnesses: unknown witness(es) {', '.join(unknown)} -- "
+                    "see `python pluto.py list-archives` (live_web is always available).")
     all_witnesses = [w for w in all_witnesses if w.name in only]
   archive_count = sum(1 for w in all_witnesses if w.name != "live_web")
 
@@ -4269,7 +4393,7 @@ def cmd_run(args) -> None:
   details.append("full histories" if args.changes else "first and last captures")
   if args.workers:
     details.append(f"{args.workers} workers")
-  UI.log("info", f"Running {len(urls):,} {_plural(len(urls), 'URL')} across {len(all_witnesses)} "
+  UI.log("info", f"Running {len(urls):,} {_plural(len(urls), 'URI')} across {len(all_witnesses)} "
                  f"{_plural(len(all_witnesses), 'witness', 'witnesses')} ({', '.join(details)})")
   UI.leaf(f"Logs: {work_dir(output_dir) / 'pluto.log'} (add -v to stream them here)")
   summary = run_witnesses(
@@ -4289,7 +4413,7 @@ def cmd_run(args) -> None:
   if summary["abandoned_witnesses"]:
     problems.append(f"{summary['abandoned_witnesses']} {_plural(summary['abandoned_witnesses'], 'archive')} left for the next run")
   if summary["skipped_routed"] or summary["recovered_by_verification"]:
-    UI.log("info", f"Routing skipped {summary['skipped_routed']:,} unlikely archive "
+    UI.log("info", f"Routing skipped {summary['skipped_routed']:,} unlikely web archive "
                    f"{_plural(summary['skipped_routed'], 'query', 'queries')} and found "
                    f"{summary['recovered_by_verification']:,} {_plural(summary['recovered_by_verification'], 'holding')} "
                    f"by re-checking empty responses")
@@ -4334,7 +4458,7 @@ def _update_router(output_dir: Path) -> None:
 def cmd_classify(args) -> None:
   output_dir = args.output_dir
   UI.line()
-  UI.log("info", "Classifying URLs...")
+  UI.log("info", "Classifying URIs...")
   established_by_archive = established_years()
   with_changes = _read_history(output_dir) != "lifespan"
   n = classify_all(output_dir, corroboration_threshold=args.corroboration_threshold,
@@ -4342,7 +4466,7 @@ def cmd_classify(args) -> None:
   written = write_results(output_dir)
   path, _ = summarize_urls(output_dir, out_path=None, established_by_archive=established_by_archive)
   written.append(path)
-  UI.log("ok", f"Classified {n:,} {_plural(n, 'URL')}"
+  UI.log("ok", f"Classified {n:,} {_plural(n, 'URI')}"
          f"{'' if with_changes else ' (lifespan only: S1/S2 need a run with --changes)'}")
   UI.tree([f"Results: {Path(output_dir).resolve()} ({', '.join(p.name for p in written)})"])
   _update_router(output_dir)
@@ -4352,7 +4476,10 @@ def cmd_classify(args) -> None:
 def cmd_list_archives(args) -> None:
   witnesses = archive_witnesses()
   UI.line()
-  UI.log("info", f"{len(witnesses)} {_plural(len(witnesses), 'archive')} loaded from registry/")
+  if not witnesses:
+    UI.log("issue", "No web archives in registry/ -- run `python pluto.py fetch-archives` first.")
+    return
+  UI.log("info", f"{len(witnesses)} {_plural(len(witnesses), 'web archive')} loaded from registry/")
   width = max((len(wc.extra["registry_entry"]["id"]) for wc in witnesses), default=0)
   UI.tree([
     f"{wc.extra['registry_entry']['id']:<{width}}  {wc.extra['registry_entry']['name']}"
@@ -4364,13 +4491,19 @@ def cmd_list_archives(args) -> None:
 def cmd_fetch_archives(args) -> None:
   UI.line()
   UI.log("info", "Fetching web archive registry from web-archive.txt...")
-  n = import_registry()
+  try:
+    n = import_registry()
+  except FileNotFoundError:
+    raise UIError("git is required to fetch the registry but was not found on PATH.")
+  except subprocess.CalledProcessError as exc:
+    detail = (exc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+    raise UIError(f"Could not clone {UPSTREAM_REGISTRY}: {detail[-1] if detail else exc}")
   UI.log("ok", f"Imported {n:,} web-archive.txt {_plural(n, 'descriptor')} into {REGISTRY_DIR}")
 
   notes = scan_backfill_notes()
   mismatches = [note for note in notes if note["mismatch"]]
   if notes:
-    UI.log("info", f"{len(notes)} {_plural(len(notes), 'archive')} disclose a backfill in their archive scope coverage")
+    UI.log("info", f"{len(notes)} {_plural(len(notes), 'web archive')} disclose a backfill in their web archive scope coverage")
   if mismatches:
     UI.log("issue", f"{len(mismatches)} disagree with the registry's own `established` field "
             f"(overridden in established_years() -- see README):")
@@ -4384,7 +4517,7 @@ def cmd_fetch_archives(args) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser(
-    prog="pluto.py", description="Reconstruct web URL histories across the live web and web archives.",
+    prog="pluto.py", description="Reconstruct web URI histories across the live web and web archives.",
   )
   parser.add_argument("--output", dest="output_dir", type=Path, default=OUTPUT_DIR, metavar="PATH",
     help="Root directory for parquet tables, raw responses and checkpoints (default: output/).")
@@ -4397,15 +4530,15 @@ def build_parser() -> argparse.ArgumentParser:
   p = sub.add_parser("list-archives", help="List the archives loaded from the registry.")
   p.set_defaults(func=cmd_list_archives)
 
-  p = sub.add_parser("run", help="Query the live web and every archive for each URL in the study.")
+  p = sub.add_parser("run", help="Query the live web and every archive for each URI in the study.")
   p.add_argument("--input", action="append", default=[], metavar="PATH|DOMAIN",
-    help="A URL list (file or folder), or a bare domain to discover URLs for; repeat to mix, "
+    help="A URI list (file or folder), or a bare domain to discover URIs for; repeat to mix, "
          "e.g. --input urls.csv --input example.com. Anything that exists on disk is read as a "
-         f"URL list, anything else is treated as a domain. Default: auto-detect a list in {INPUT_DIR}. "
-         "Ignored once URLs already exist for this study.")
+         f"URI list, anything else is treated as a domain. Default: auto-detect a list in {INPUT_DIR}. "
+         "Ignored once URIs already exist for this study.")
   p.add_argument("--scope", default=None, metavar="SCOPE",
     help="What to discover for a domain given via --input: root (its own homepage), hosts (one "
-         "homepage per subdomain), deep (every archived URL with a path), or a comma-separated "
+         "homepage per subdomain), deep (every archived URI with a path), or a comma-separated "
          "mix. Default: all.")
   p.add_argument("--witnesses", default=None, metavar="IDS",
     help="Comma-separated witnesses to query, e.g. live_web,ia,arq. Default: the archives routing "
@@ -4417,7 +4550,7 @@ def build_parser() -> argparse.ArgumentParser:
     help="This process's shard, e.g. 2/8. Detected automatically from SLURM/SGE job arrays.")
   p.add_argument("--min-witnesses", dest="stop_early_threshold", type=int,
     default=None, metavar="N",
-    help="Skip a URL's remaining witnesses once its state is certain -- alive in one, or "
+    help="Skip a URI's remaining witnesses once its state is certain -- alive in one, or "
          "inaccessible in at least N (pairs with --witnesses). On by default at "
     f"N={DEFAULT_CORROBORATION_THRESHOLD}, except with --changes, where every witness's "
          "full history is wanted instead; pass --min-witnesses explicitly to switch it back "
@@ -4429,14 +4562,14 @@ def build_parser() -> argparse.ArgumentParser:
     help="Period of interest for routing: archives (and collections) whose declared coverage misses "
          "it are not queried, e.g. 2016-2020 or 2010-. Default: all time.")
   p.add_argument("--retry", action="store_true",
-    help="Also re-attempt URLs a witness gave up on for good last run (e.g. a live-web check "
+    help="Also re-attempt URIs a witness gave up on for good last run (e.g. a live-web check "
          "that never came back cleanly), not just ones it hasn't reached yet. Combine with "
          "--witnesses to retry just one, e.g. --witnesses live_web --retry.")
   p.set_defaults(func=cmd_run)
 
-  p = sub.add_parser("classify", help="Classify every URL's state (S0-S4) from its collected evidence.")
+  p = sub.add_parser("classify", help="Classify every URI's state (S0-S4) from its collected evidence.")
   p.add_argument("--corroboration", dest="corroboration_threshold", type=int, default=DEFAULT_CORROBORATION_THRESHOLD, metavar="N",
-    help="Independent witnesses required to score a URL S3.")
+    help="Independent witnesses required to score a URI S3.")
   p.set_defaults(func=cmd_classify)
 
   return parser
@@ -4448,6 +4581,10 @@ def main(argv: list[str] | None = None) -> int:
   if not args.command:
     parser.print_help()
     return 0
+  try:
+    sys.stdout.reconfigure(line_buffering=True)
+  except (AttributeError, ValueError):
+    pass
   output_dir = Path(args.output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
   _move_old_layout(output_dir)
