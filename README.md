@@ -2,7 +2,7 @@
 
 ## Overview
 
-*Pluto* is a research tool for reconstructing the history of websites as recorded by web archives. It supports research into URI lifespan, link rot, content change and web persistence by querying the live web and the web archives in our [web-archive.txt registry](https://github.com/overbrowsing/web-archive.txt#registry). Findings are corroborated across web archives rather than taken from a single source: *testis unus, testis nullus* (one witness is no witness).
+*Pluto* is a Memento router for reconstructing the history of websites. It supports research into URI lifespan, link rot, content change and web persistence by querying the live web and the web archives in our [web-archive.txt registry](https://github.com/overbrowsing/web-archive.txt#registry). Findings are corroborated across web archives rather than taken from a single source: *testis unus, testis nullus* (one witness is no witness).
 
 *Pluto* uses a model, based on manifest-informed Memento routing with response verification, to predict which web archives are likely to hold each URI and query only those. The model comes trained and keeps learning from your runs. Built for HPC-scale longitudinal research, it supports checkpointing, job sharding, per web archive rate limiting and Parquet output.
 
