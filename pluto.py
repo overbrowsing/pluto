@@ -5,6 +5,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import base64
 import bisect
 import csv
 import duckdb
@@ -25,7 +26,6 @@ import requests
 import signal
 import socket
 import sqlite3
-import subprocess
 import threading
 import time
 import uuid
@@ -57,11 +57,17 @@ INPUT_DIR = REPO_ROOT / "input"
 OUTPUT_DIR = REPO_ROOT / "output"
 REGISTRY_DIR = REPO_ROOT / "registry"
 
-UPSTREAM_REGISTRY = "https://github.com/overbrowsing/web-archive.txt.git"
+REGISTRY_REPO = "overbrowsing/web-archive.txt"
+REGISTRY_HOME = "https://overbrowsing.com/web-archive.txt/registry"
+REGISTRY_HOME_FILES = f"{REGISTRY_HOME}/files.json"
+REGISTRY_CDN = f"https://cdn.jsdelivr.net/gh/{REGISTRY_REPO}@main/registry"
+REGISTRY_CDN_FILES = f"https://data.jsdelivr.com/v1/packages/gh/{REGISTRY_REPO}@main?structure=flat"
+REGISTRY_GITHUB = f"https://raw.githubusercontent.com/{REGISTRY_REPO}/main/registry"
+REGISTRY_GITHUB_FILES = f"https://api.github.com/repos/{REGISTRY_REPO}/contents/registry?ref=main"
 
 # ------------------- Settings -------------------
 
-USER_AGENT = os.environ.get("PLUTO_USER_AGENT", "Pluto :: Overbrowsing")
+USER_AGENT = os.environ.get("PLUTO_USER_AGENT", "Mozilla/5.0 (compatible; Overbrowsing; Pluto; +https://overbrowsing.com)")
 
 LIVE_WEB_SETTINGS = {
   "timeout_seconds": 10,
@@ -89,6 +95,8 @@ RATE_LIMITER_SETTINGS = {
   "ease_up_factor": 1.02,
   "back_off_factor": 2.0,
   "soft_back_off_factor": 1.25,
+  "max_pause_seconds": 60,
+  "share_of_declared_limit": 0.9,
 }
 
 CIRCUIT_BREAKER_SETTINGS = {
@@ -405,8 +413,19 @@ def _established_year(value) -> int | None:
   return int(text) if text.isdigit() else None
 
 
+_DECLARED_LIMIT = re.compile(r"(\d+)\s*req(?:uest)?s?\s*/\s*(\d+)\s*(s|m)", re.I)
+
+
+def _declared_requests_per_second(text: str) -> float | None:
+  line = re.search(r"^\s*rate_limit\s*=[^#\n]*#(.*)$", text, re.M)
+  limits = _DECLARED_LIMIT.findall(line.group(1)) if line else []
+  rates = [int(n) / (int(per) * (60 if unit.lower() == "m" else 1)) for n, per, unit in limits if int(n) and int(per)]
+  return min(rates, default=None)
+
+
 def _compile_one(toml_path: Path) -> dict | None:
-  data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+  text = toml_path.read_text(encoding="utf-8")
+  data = tomllib.loads(text)
   archive, api = data.get("archive", {}), data.get("api", {})
 
   cdx_endpoint, cdx_access = _endpoint(api, "cdx", "query")
@@ -419,6 +438,7 @@ def _compile_one(toml_path: Path) -> dict | None:
     "id": archive.get("id") or toml_path.parent.name,
     "name": _display_name(archive.get("name")),
     "rate_limited": bool(api.get("rate_limit", True)),
+    "declared_rps": _declared_requests_per_second(text),
     "cdx_endpoint": cdx_endpoint, "cdx_access": cdx_access,
     "timemap_endpoint": timemap_endpoint, "timemap_access": timemap_access,
     "established": _established_year(archive.get("established")),
@@ -476,31 +496,59 @@ def _manifest_declarations(archive: dict, entry: dict) -> dict:
   }
 
 
+def _registry_get(session: requests.Session, url: str) -> requests.Response:
+  response = session.get(url, headers={"User-Agent": USER_AGENT}, timeout=20)
+  response.raise_for_status()
+  return response
+
+
+def _registry_files(session: requests.Session) -> tuple[dict[str, str | None], list[str]]:
+  for sources, url in (([REGISTRY_HOME, REGISTRY_CDN], REGISTRY_HOME_FILES), ([REGISTRY_CDN], REGISTRY_CDN_FILES)):
+    try:
+      files = _registry_get(session, url).json()["files"]
+      found = ((re.fullmatch(r"/registry/([\w-]+)/web-archive\.txt", f["name"]), f["hash"]) for f in files)
+      if listed := {m.group(1): digest for m, digest in found if m}:
+        return listed, sources
+    except (RequestException, ValueError, KeyError):
+      pass
+  entries = _registry_get(session, REGISTRY_GITHUB_FILES).json()
+  listed = {e["name"]: None for e in entries if e["type"] == "dir"}
+  if not listed:
+    raise RequestException("the registry listing is empty")
+  return listed, [REGISTRY_CDN]
+
+
+def _registry_file(session: requests.Session, dest: Path, sources: list[str], archive_id: str, digest: str | None) -> bytes:
+  def current(content: bytes) -> bool:
+    return base64.b64encode(hashlib.sha256(content).digest()).decode() == digest
+
+  local = dest / archive_id / "web-archive.txt"
+  if digest and local.is_file() and current(content := local.read_bytes()):
+    return content
+  for source in sources:
+    try:
+      content = _registry_get(session, f"{source}/{archive_id}/web-archive.txt").content
+      if digest is None or current(content):
+        return content
+    except RequestException:
+      pass
+  return _registry_get(session, f"{REGISTRY_GITHUB}/{archive_id}/web-archive.txt").content
+
+
 def import_registry(dest: Path = REGISTRY_DIR) -> int:
-  import tempfile
-
   dest = Path(dest)
+  with _make_session() as session, ThreadPoolExecutor(max_workers=16) as pool:
+    listed, sources = _registry_files(session)
+    contents = list(pool.map(lambda item: _registry_file(session, dest, sources, *item), listed.items()))
 
-  def _copy_all(registry_dir: Path) -> int:
-    entries = [
-      (src_file.parent.name, src_file.read_bytes())
-      for src_file in sorted(registry_dir.glob("*/web-archive.txt"))
-    ]
-    dest.mkdir(parents=True, exist_ok=True)
-    for child in dest.iterdir():
-      if child.is_dir():
-        shutil.rmtree(child)
-    for name, content in entries:
-      archive_dir = dest / name
-      archive_dir.mkdir(parents=True, exist_ok=True)
-      (archive_dir / "web-archive.txt").write_bytes(content)
-    return len(entries)
-
-  with tempfile.TemporaryDirectory() as tmp:
-    clone_dir = Path(tmp) / "web-archive.txt"
-    subprocess.run(["git", "clone", "--depth", "1", UPSTREAM_REGISTRY, str(clone_dir)],
-            check=True, capture_output=True)
-    return _copy_all(clone_dir / "registry")
+  dest.mkdir(parents=True, exist_ok=True)
+  for child in dest.iterdir():
+    if child.is_dir() and child.name not in listed:
+      shutil.rmtree(child)
+  for archive_id, content in zip(listed, contents):
+    (dest / archive_id).mkdir(exist_ok=True)
+    (dest / archive_id / "web-archive.txt").write_bytes(content)
+  return len(listed)
 
 
 def compile_archives(registry_dir: Path = REGISTRY_DIR) -> list[dict]:
@@ -1042,7 +1090,10 @@ class WebArchiveAdapter(ArchiveAdapter):
     if resp.status_code == 404:
       return ""
     if resp.status_code == 429:
-      raise WitnessError("rate_limited", f"{self.entry.id} rate limit")
+      error = WitnessError("rate_limited", f"{self.entry.id} rate limit")
+      asked = resp.headers.get("Retry-After")
+      error.retry_after = _retry_after_seconds(asked) if asked else None
+      raise error
     if 500 <= resp.status_code <= 504:
       raise WitnessError("server_error", f"{self.entry.id} HTTP {resp.status_code}")
     if resp.status_code >= 400:
@@ -1675,16 +1726,22 @@ class _ShuttingDown(BaseException):
 
 class RateLimiter:
 
-  def __init__(self, requests_per_second: float, settings: dict = RATE_LIMITER_SETTINGS):
+  def __init__(self, requests_per_second: float, settings: dict = RATE_LIMITER_SETTINGS, limit: float | None = None):
+    if limit:
+      requests_per_second = min(requests_per_second, limit * settings["share_of_declared_limit"])
     base_interval = 1.0 / max(requests_per_second, 0.001)
-    self._floor_interval = base_interval / settings["max_speedup"]
+    self._floor_interval = base_interval if limit else base_interval / settings["max_speedup"]
     self._ceiling_interval = base_interval * settings["max_slowdown"]
     self._ease_up_factor = settings["ease_up_factor"]
     self._back_off_factor = settings["back_off_factor"]
     self._soft_back_off_factor = settings.get("soft_back_off_factor", settings["back_off_factor"])
+    self._max_pause = settings["max_pause_seconds"]
     self._interval = base_interval
     self._lock = threading.Lock()
     self._next_allowed = 0.0
+    self._paused_until = 0.0
+    self._refusals = 0
+    self._lessons = 0
 
   def wait(self) -> None:
     with self._lock:
@@ -1697,12 +1754,25 @@ class RateLimiter:
 
   def record_success(self) -> None:
     with self._lock:
-      self._interval = max(self._floor_interval, self._interval / self._ease_up_factor)
+      if time.monotonic() < self._paused_until:
+        return
+      self._refusals = 0
+      self._interval = max(self._floor_interval, self._interval / (1 + (self._ease_up_factor - 1) / (1 + self._lessons)))
 
-  def record_failure(self, hard: bool = True) -> None:
-    factor = self._back_off_factor if hard else self._soft_back_off_factor
+  def record_failure(self, hard: bool = True, retry_after: float | None = None) -> None:
     with self._lock:
+      now = time.monotonic()
+      if now < self._paused_until:
+        return
+      factor = self._back_off_factor if hard else self._soft_back_off_factor
       self._interval = min(self._ceiling_interval, self._interval * factor)
+      if not hard:
+        return
+      self._refusals += 1
+      self._lessons = min(self._lessons + 1, 4)
+      pause = retry_after or min(self._max_pause, 2 ** self._refusals) * random.uniform(0.5, 1)
+      self._paused_until = now + pause
+      self._next_allowed = max(self._next_allowed, self._paused_until)
 
   @property
   def current_rps(self) -> float:
@@ -2139,10 +2209,10 @@ def discover_candidates(
       raise UIError(
         f"Can't discover URIs for {domain} with {', '.join(timemap_only)} alone: "
         f"{_plural(len(timemap_only), 'it only offers', 'they only offer')} a Memento timemap, which answers "
-        "for one exact URI at a time and can't list a domain. Add an archive whose CDX can list a "
+        "for one exact URI at a time and can't list a domain -- add an archive whose CDX can list a "
         "domain (e.g. --witnesses ia," + ",".join(timemap_only) + "), or pass a URI list with --input.")
-    raise UIError("No archives with an online CDX endpoint found in the registry "
-            "(run `python pluto.py fetch-archives` first, or check --archives).")
+    raise UIError("No archives with an online CDX endpoint found in the registry -- "
+            "run `python pluto.py fetch-archives` first, or check --archives.")
 
   earliest_host: dict[str, str] = {}
   earliest_url: dict[str, str] = {}
@@ -2887,7 +2957,7 @@ def build_runtimes(witness_configs: list[WitnessConfig], breaker_cfg: dict) -> d
     runtimes[wc.name] = WitnessRuntime(
       config=wc,
       adapter=ADAPTER_REGISTRY[wc.adapter](wc),
-      limiter=RateLimiter(wc.requests_per_second),
+      limiter=RateLimiter(wc.requests_per_second, limit=wc.extra.get("registry_entry", {}).get("declared_rps")),
       breaker=CircuitBreaker(**cfg),
     )
     runtimes[wc.name].adapter.limiter = runtimes[wc.name].limiter
@@ -2953,7 +3023,8 @@ def _process_unit(uid, witness, original_url, runtime, raw_store, store,
     if error.error_class in adapter.breaker_signals:
       breaker.record_failure()
     if error.error_class in adapter.limiter_signals:
-      runtime.limiter.record_failure(hard=error.error_class in adapter.hard_signals)
+      runtime.limiter.record_failure(
+        hard=error.error_class in adapter.hard_signals, retry_after=getattr(error, "retry_after", None))
   attempts = store.attempts(uid, witness) + 1
   if should_retry(error.error_class, attempts):
     store.mark_retry(uid, witness, error.error_class)
@@ -4214,8 +4285,8 @@ def _prepare_urls(output_dir: Path, input_values, scope_spec: str | None, only_w
       paths = _default_candidates()
       if not paths:
         raise UIError(
-          f"No URIs picked yet, and no input found. Put a URI list (.txt, .csv, .tsv, .json, .xml sitemap or CDX, optionally .gz) "
-          f"in {INPUT_DIR} -- or point --input at a file/folder, or domain."
+          f"No URIs picked yet, and no input found -- put a URI list (.txt, .csv, .tsv, .json, .xml sitemap or CDX, optionally .gz) "
+          f"in {INPUT_DIR}, or point --input at a file/folder, or domain."
         )
       _pick_from_files(output_dir, paths, allowed_url_types=file_scope_types)
     else:
@@ -4278,7 +4349,7 @@ def _ensure_urls(output_dir: Path, input_values, scope_spec: str | None, only_wi
         _prepare_urls(output_dir, input_values, scope_spec, only_witnesses)
         built = built or was_empty
         if not has_rows(output_dir, "urls"):
-          raise UIError("No URIs found. Point --input at a file/folder, or domain.")
+          raise UIError("No URIs found -- point --input at a file/folder, or domain.")
         ready.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
     finally:
       try:
@@ -4313,11 +4384,11 @@ def _parse_shard(spec: str | None) -> tuple[int, int]:
   if spec:
     parts = spec.split("/")
     if len(parts) not in (1, 2):
-      raise UIError(f"--shard must be 'i' or 'i/n' -- got {spec!r}.")
+      raise UIError(f"--shard must be 'i' or 'i/n', got {spec!r}.")
     shard = _safe_int(parts[0])
     num_shards = _safe_int(parts[1]) if len(parts) == 2 else None
     if shard is None or (len(parts) == 2 and num_shards is None):
-      raise UIError(f"--shard must be 'i' or 'i/n' with integers -- got {spec!r}.")
+      raise UIError(f"--shard must be 'i' or 'i/n' with integers, got {spec!r}.")
   if shard is None or num_shards is None:
     detected = _hpc_shard_from_env()
     if detected:
@@ -4336,7 +4407,7 @@ def _parse_shard(spec: str | None) -> tuple[int, int]:
   num_shards = 1 if num_shards is None else num_shards
   if not (0 <= shard < num_shards):
     raise UIError(
-      f"--shard index must be in [0, {num_shards}) -- got {shard}. If this came from "
+      f"--shard index must be in [0, {num_shards}), got {shard} -- if this came from "
       f"a job array, check its index range starts at 0, or pass --shard i/n explicitly."
     )
   return shard, num_shards
@@ -4350,21 +4421,21 @@ def _witness_names(spec: str | None) -> list[str] | None:
 
 
 def cmd_run(args) -> None:
+  UI.line()
   shard, num_shards = _parse_shard(args.shard)
 
   output_dir = args.output_dir
   history = "full" if args.changes else "lifespan"
   _claim_history(output_dir, history)
-  UI.line()
   if _ensure_urls(output_dir, args.input, args.scope, args.witnesses):
     UI.line()
 
   urls, total_urls = _load_urls(output_dir, args.limit, shard, num_shards)
   if total_urls == 0:
-    raise UIError("No URIs found. Point --input at a file/folder, or domain.")
+    raise UIError("No URIs found -- point --input at a file/folder, or domain.")
 
   if args.workers is not None and args.workers < 1:
-    raise UIError(f"--workers must be at least 1 -- got {args.workers}.")
+    raise UIError(f"--workers must be at least 1, got {args.workers}.")
   only = _witness_names(args.witnesses)
   all_witnesses = [live_witness()] + archive_witnesses()
   if only:
@@ -4477,7 +4548,9 @@ def cmd_list_archives(args) -> None:
   witnesses = archive_witnesses()
   UI.line()
   if not witnesses:
-    UI.log("issue", "No web archives in registry/ -- run `python pluto.py fetch-archives` first.")
+    UI.log("issue", "No web archives in registry/")
+    UI.leaf("Run `python pluto.py fetch-archives` first", last=True)
+    UI.line()
     return
   UI.log("info", f"{len(witnesses)} {_plural(len(witnesses), 'web archive')} loaded from registry/")
   width = max((len(wc.extra["registry_entry"]["id"]) for wc in witnesses), default=0)
@@ -4493,11 +4566,8 @@ def cmd_fetch_archives(args) -> None:
   UI.log("info", "Fetching web archive registry from web-archive.txt...")
   try:
     n = import_registry()
-  except FileNotFoundError:
-    raise UIError("git is required to fetch the registry but was not found on PATH.")
-  except subprocess.CalledProcessError as exc:
-    detail = (exc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
-    raise UIError(f"Could not clone {UPSTREAM_REGISTRY}: {detail[-1] if detail else exc}")
+  except (RequestException, ValueError) as exc:
+    raise UIError(f"Could not fetch the web archive registry: {exc}")
   UI.log("ok", f"Imported {n:,} web-archive.txt {_plural(n, 'descriptor')} into {REGISTRY_DIR}")
 
   notes = scan_backfill_notes()
@@ -4598,7 +4668,10 @@ def main(argv: list[str] | None = None) -> int:
   try:
     args.func(args)
   except UIError as exc:
-    UI.log("error", str(exc))
+    message, _, hint = str(exc).partition(" -- ")
+    UI.log("error", message.rstrip("."))
+    if hint:
+      UI.leaf(hint[0].upper() + hint[1:].rstrip("."), last=True)
     return 1
   except KeyboardInterrupt:
     print("\nInterrupted. Progress is saved; run the same command again to resume.")
